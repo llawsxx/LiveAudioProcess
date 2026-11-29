@@ -29,7 +29,7 @@ typedef struct {
     uint8_t output_bit_resolution;
     uint8_t output_channels;
 } usb_host_audio_stats_t;
-usb_host_audio_t usb_host_audio_start(int fd, int processing_rate,
+usb_host_audio_t usb_host_audio_start(int input_fd, int output_fd, int processing_rate,
                                       int input_sample_rate, int input_bit_depth,
                                       int output_sample_rate, int output_bit_depth,
                                       int enable_input, int enable_output,

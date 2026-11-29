@@ -181,8 +181,9 @@ class MainActivity : ComponentActivity() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != usbPermissionAction) return
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            usbPermissionCallback?.invoke(granted)
+            val callback = usbPermissionCallback
             usbPermissionCallback = null
+            callback?.invoke(granted)
         }
     }
 
@@ -218,18 +219,39 @@ class MainActivity : ComponentActivity() {
             onResult(true)
             return
         }
+        if (usbPermissionCallback != null) {
+            onResult(false)
+            return
+        }
         usbPermissionCallback = onResult
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
             if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val permissionIntent = PendingIntent.getBroadcast(
             this, 0, Intent(usbPermissionAction).setPackage(packageName), flags
         )
-        usbManager.requestPermission(device, permissionIntent)
+        runCatching { usbManager.requestPermission(device, permissionIntent) }.onFailure {
+            usbPermissionCallback = null
+            onResult(false)
+        }
     }
 
     fun hasUsbAudioDevice(deviceKey: String = USB_HOST_DEVICE_AUTO): Boolean {
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         return findUsbAudioDevice(usbManager, deviceKey) != null
+    }
+
+    fun requestUsbAudioPermissions(deviceKeys: List<String>, onResult: (Boolean) -> Unit) {
+        val keys = deviceKeys.distinct()
+        fun requestNext(index: Int) {
+            if (index >= keys.size) {
+                onResult(true)
+                return
+            }
+            requestUsbAudioPermission(keys[index]) { granted ->
+                if (granted) requestNext(index + 1) else onResult(false)
+            }
+        }
+        requestNext(0)
     }
 }
 
@@ -336,7 +358,14 @@ private fun LiveAudioProcessApp() {
     var usbOutputDitherEnabled by remember { mutableStateOf(prefs.getBoolean("usbOutputDitherEnabled", true)) }
     var systemInputDeviceKey by remember { mutableStateOf(prefs.getString("systemInputDeviceKey", SYSTEM_DEVICE_BUILTIN_INPUT) ?: SYSTEM_DEVICE_BUILTIN_INPUT) }
     var systemOutputDeviceKey by remember { mutableStateOf(prefs.getString("systemOutputDeviceKey", SYSTEM_DEVICE_BUILTIN_OUTPUT) ?: SYSTEM_DEVICE_BUILTIN_OUTPUT) }
-    var usbHostDeviceKey by remember { mutableStateOf(prefs.getString("usbHostDeviceKey", USB_HOST_DEVICE_AUTO) ?: USB_HOST_DEVICE_AUTO) }
+    val savedUsbDevices = remember {
+        UsbHostDeviceSelection.restore(
+            prefs.getString("usbInputDeviceKey", null), prefs.getString("usbOutputDeviceKey", null),
+            prefs.getString("usbHostDeviceKey", null)
+        )
+    }
+    var usbInputDeviceKey by remember { mutableStateOf(savedUsbDevices.inputKey) }
+    var usbOutputDeviceKey by remember { mutableStateOf(savedUsbDevices.outputKey) }
     var deviceChoicesEpoch by remember { mutableIntStateOf(0) }
     val legacyUsbBurstPackets = prefs.getInt("usbBurstPackets", 8)
     var usbInputBurstPackets by remember {
@@ -368,7 +397,7 @@ private fun LiveAudioProcessApp() {
     val systemInputDevices = remember(deviceChoicesEpoch) { engine.availableSystemInputDevices() }
     val systemOutputDevices = remember(deviceChoicesEpoch) { engine.availableSystemOutputDevices() }
     val usbHostDevices = remember(deviceChoicesEpoch) { engine.availableUsbHostDevices() }
-    val channelPairs = remember(input, usbHostDeviceKey, deviceChoicesEpoch) { if (input == InputSource.USB) engine.availableInputPairs() else listOf(ChannelPair(0, "Mono / Mic")) }
+    val channelPairs = remember(input, usbInputDeviceKey, deviceChoicesEpoch) { if (input == InputSource.USB) engine.availableInputPairs() else listOf(ChannelPair(0, "Mono / Mic")) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasPermission = it }
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) pendingBluetoothOutput?.let { output = it }; pendingBluetoothOutput = null }
     DisposableEffect(activity, screenAlwaysOn) {
@@ -401,14 +430,16 @@ private fun LiveAudioProcessApp() {
                 engine.routeNotice?.startsWith("设备切换失败，已恢复") == true &&
                 (systemInputDeviceKey != engine.systemInputDeviceKey ||
                     systemOutputDeviceKey != engine.systemOutputDeviceKey ||
-                    usbHostDeviceKey != engine.usbHostDeviceKey)) {
+                    usbInputDeviceKey != engine.usbInputDeviceKey || usbOutputDeviceKey != engine.usbOutputDeviceKey)) {
                 systemInputDeviceKey = engine.systemInputDeviceKey
                 systemOutputDeviceKey = engine.systemOutputDeviceKey
-                usbHostDeviceKey = engine.usbHostDeviceKey
+                usbInputDeviceKey = engine.usbInputDeviceKey
+                usbOutputDeviceKey = engine.usbOutputDeviceKey
                 prefs.edit()
                     .putString("systemInputDeviceKey", systemInputDeviceKey)
                     .putString("systemOutputDeviceKey", systemOutputDeviceKey)
-                    .putString("usbHostDeviceKey", usbHostDeviceKey)
+                    .putString("usbInputDeviceKey", usbInputDeviceKey)
+                    .putString("usbOutputDeviceKey", usbOutputDeviceKey)
                     .apply()
             }
             val actualUsbOutputHostActive = engine.usbOutputHostActive
@@ -542,7 +573,7 @@ private fun LiveAudioProcessApp() {
         wifiOutputEnabled -> engine.configureNetwork(1, wifiTransport, wifiCodec, wifiAacBitrate, wifiSendHost, wifiSendPort.toIntOrNull() ?: 40100, wifiPacketDuration.toIntOrNull()?.coerceIn(1, 100) ?: 20, 0, 50, 1000)
         else -> { engine.clearNetwork(); false }
     }
-    fun syncEngine() { val inputBufferMaxMs = (systemInputBufferMaxMs.toIntOrNull() ?: 20).coerceIn(5, 200); val outputBufferMaxMs = (systemOutputBufferMaxMs.toIntOrNull() ?: 40).coerceIn(5, 200); val usbInputMaxMs = (usbInputBufferMaxMs.toIntOrNull() ?: 20).coerceIn(5, 200); engine.configureAudioFormat(rate, outputRate, usbInputBitDepth, usbOutputBitDepth); engine.configureDeviceSelection(systemInputDeviceKey, systemOutputDeviceKey, usbHostDeviceKey); engine.bufferFrames = buffer; engine.wifiClockCorrectionEnabled = wifiClockCorrectionEnabled; engine.wifiQosEnabled = wifiQosEnabled; engine.wifiRetransmitEnabled = wifiRetransmitEnabled; engine.wifiDynamicBufferEnabled = wifiDynamicBufferEnabled; engine.wifiManualBufferBias = wifiManualBufferBias; engine.wifiOpusFrameMs = wifiOpusFrameMs; engine.wifiOpusProfile = wifiOpusProfile; engine.configureSystemOutputBuffer(outputBufferMaxMs); engine.configureSystemInputBuffer(inputBufferMaxMs); engine.configureUsbInputBuffer(usbInputMaxMs); engine.applyEffects(effects); engine.wifiInputTimeoutMs = ((wifiInputTimeout.toFloatOrNull() ?: 1f) * 1000f).toInt().coerceIn(100, 60_000); engine.updateRouting(input, output, channelPair); effects.save(prefs); prefs.edit().putInt("rate", rate).putInt("outputRate", outputRate).putInt("usbInputBitDepth", usbInputBitDepth).putInt("usbOutputBitDepth", usbOutputBitDepth).putInt("buffer", buffer).putInt("systemOutputBufferMaxMs", outputBufferMaxMs).putInt("systemInputBufferMaxMs", inputBufferMaxMs).putInt("usbInputBufferMaxMs", usbInputMaxMs).putInt("channelPair", channelPair).putString("input", input.name).putString("output", output.name).putString("systemInputDeviceKey", systemInputDeviceKey).putString("systemOutputDeviceKey", systemOutputDeviceKey).putString("usbHostDeviceKey", usbHostDeviceKey).putBoolean("wifiOutputEnabled", wifiOutputEnabled).putBoolean("wifiClockCorrectionEnabled", wifiClockCorrectionEnabled).putBoolean("wifiDynamicBufferEnabled", wifiDynamicBufferEnabled).putBoolean("wifiRetransmitEnabled", wifiRetransmitEnabled).putInt("wifiManualBufferBiasPermille", (wifiManualBufferBias * 1000f).roundToInt()).putBoolean("wifiActive", wifiActive).apply() }
+    fun syncEngine() { val inputBufferMaxMs = (systemInputBufferMaxMs.toIntOrNull() ?: 20).coerceIn(5, 200); val outputBufferMaxMs = (systemOutputBufferMaxMs.toIntOrNull() ?: 40).coerceIn(5, 200); val usbInputMaxMs = (usbInputBufferMaxMs.toIntOrNull() ?: 20).coerceIn(5, 200); engine.configureAudioFormat(rate, outputRate, usbInputBitDepth, usbOutputBitDepth); engine.configureDeviceSelection(systemInputDeviceKey, systemOutputDeviceKey, usbInputDeviceKey, usbOutputDeviceKey); engine.bufferFrames = buffer; engine.wifiClockCorrectionEnabled = wifiClockCorrectionEnabled; engine.wifiQosEnabled = wifiQosEnabled; engine.wifiRetransmitEnabled = wifiRetransmitEnabled; engine.wifiDynamicBufferEnabled = wifiDynamicBufferEnabled; engine.wifiManualBufferBias = wifiManualBufferBias; engine.wifiOpusFrameMs = wifiOpusFrameMs; engine.wifiOpusProfile = wifiOpusProfile; engine.configureSystemOutputBuffer(outputBufferMaxMs); engine.configureSystemInputBuffer(inputBufferMaxMs); engine.configureUsbInputBuffer(usbInputMaxMs); engine.applyEffects(effects); engine.wifiInputTimeoutMs = ((wifiInputTimeout.toFloatOrNull() ?: 1f) * 1000f).toInt().coerceIn(100, 60_000); engine.updateRouting(input, output, channelPair); effects.save(prefs); prefs.edit().putInt("rate", rate).putInt("outputRate", outputRate).putInt("usbInputBitDepth", usbInputBitDepth).putInt("usbOutputBitDepth", usbOutputBitDepth).putInt("buffer", buffer).putInt("systemOutputBufferMaxMs", outputBufferMaxMs).putInt("systemInputBufferMaxMs", inputBufferMaxMs).putInt("usbInputBufferMaxMs", usbInputMaxMs).putInt("channelPair", channelPair).putString("input", input.name).putString("output", output.name).putString("systemInputDeviceKey", systemInputDeviceKey).putString("systemOutputDeviceKey", systemOutputDeviceKey).putString("usbInputDeviceKey", usbInputDeviceKey).putString("usbOutputDeviceKey", usbOutputDeviceKey).putBoolean("wifiOutputEnabled", wifiOutputEnabled).putBoolean("wifiClockCorrectionEnabled", wifiClockCorrectionEnabled).putBoolean("wifiDynamicBufferEnabled", wifiDynamicBufferEnabled).putBoolean("wifiRetransmitEnabled", wifiRetransmitEnabled).putInt("wifiManualBufferBiasPermille", (wifiManualBufferBias * 1000f).roundToInt()).putBoolean("wifiActive", wifiActive).apply() }
     LaunchedEffect(input, channelPair, output, wifiOutputEnabled, wifiClockCorrectionEnabled, wifiCodec, wifiOpusFrameMs, wifiOpusProfile, rate, outputRate, usbInputBitDepth, usbOutputBitDepth, buffer) {
         syncEngine()
         if (input == InputSource.WIFI || wifiOutputEnabled) wifiActive = configureWifiForCurrentRoute()
@@ -688,9 +719,9 @@ private fun LiveAudioProcessApp() {
             routeNotice = "无法打开 USB 声卡授权窗口"
             return
         }
-        currentActivity.requestUsbAudioPermission(usbHostDeviceKey) { granted ->
+        currentActivity.requestUsbAudioPermission(usbInputDeviceKey) { granted ->
             if (granted) applyInputSelection(selected)
-            else routeNotice = if (currentActivity.hasUsbAudioDevice(usbHostDeviceKey))
+            else routeNotice = if (currentActivity.hasUsbAudioDevice(usbInputDeviceKey))
                 "USB 声卡授权被拒绝，未切换输入"
             else "未检测到 USB 声卡，未切换输入"
         }
@@ -719,11 +750,23 @@ private fun LiveAudioProcessApp() {
             routeNotice = "无法打开 USB 声卡授权窗口"
             return
         }
-        currentActivity.requestUsbAudioPermission(usbHostDeviceKey) { granted ->
+        currentActivity.requestUsbAudioPermission(usbOutputDeviceKey) { granted ->
             if (granted) applyOutputSelection(selected)
-            else routeNotice = if (currentActivity.hasUsbAudioDevice(usbHostDeviceKey))
+            else routeNotice = if (currentActivity.hasUsbAudioDevice(usbOutputDeviceKey))
                 "USB 声卡授权被拒绝，未切换输出"
             else "未检测到 USB 声卡，未切换输出"
+        }
+    }
+    fun selectUsbDevice(key: String, forInput: Boolean) {
+        val applySelection = {
+            if (forInput) usbInputDeviceKey = key else usbOutputDeviceKey = key
+            syncEngine()
+        }
+        val currentActivity = activity as? MainActivity
+        if (currentActivity == null) applySelection()
+        else currentActivity.requestUsbAudioPermission(key) { granted ->
+            if (granted) applySelection()
+            else routeNotice = "USB ${if (forInput) "输入" else "输出"}设备授权被拒绝，未切换设备"
         }
     }
     Scaffold(containerColor = Ink, topBar = {
@@ -740,9 +783,13 @@ private fun LiveAudioProcessApp() {
                     if (currentActivity == null) {
                         startMonitoring()
                     } else {
-                        currentActivity.requestUsbAudioPermission(usbHostDeviceKey) { granted ->
+                        val usbKeys = listOfNotNull(
+                            usbInputDeviceKey.takeIf { input == InputSource.USB },
+                            usbOutputDeviceKey.takeIf { output == OutputSource.USB }
+                        )
+                        currentActivity.requestUsbAudioPermissions(usbKeys) { granted ->
                             if (granted) startMonitoring()
-                            else routeNotice = "USB AUDIO CODEC 权限被拒绝，未启动监听"
+                            else routeNotice = "USB 输入或输出设备授权被拒绝，未启动监听"
                         }
                     }
                 } else {
@@ -821,7 +868,15 @@ private fun LiveAudioProcessApp() {
                 }
             }
             LevelPanel(inputLevelL, inputLevelR, outputLevelL, outputLevelR, inputPeakL, inputPeakR, outputPeakL, outputPeakR, limiterGain, limiterReleaseMs, loudnessBaseGain, loudnessPeakGain, running, running && effects.dspEnabled && effects.limiterEnabled, running && effects.dspEnabled && effects.loudnessEnabled, running && input == InputSource.WIFI && wifiActive, wifiReceiveStats, running && input != InputSource.WIFI && wifiOutputEnabled && wifiActive, wifiTransmitStats, waveformData, showWaveforms, showLevelMeters, { showWaveforms = it; prefs.edit().putBoolean("showWaveforms", it).apply() }, { showLevelMeters = it; prefs.edit().putBoolean("showLevelMeters", it).apply() }, { NativeAudio.clearNetworkReceiveStats(); wifiReceiveStats = NativeAudio.networkReceiveStats() })
-            RoutingPanel2(input, { selectInput(it) }, output, { selectOutput(it) }, systemInputDevices, systemInputDeviceKey, { systemInputDeviceKey = it; syncEngine() }, systemOutputDevices, systemOutputDeviceKey, { systemOutputDeviceKey = it; syncEngine() }, usbHostDevices, usbHostDeviceKey, { key -> val currentActivity = activity as? MainActivity; if (currentActivity == null) { usbHostDeviceKey = key; syncEngine() } else currentActivity.requestUsbAudioPermission(key) { granted -> if (granted) { usbHostDeviceKey = key; syncEngine() } else routeNotice = "USB 声卡授权被拒绝，未切换设备" } }, wifiOutputEnabled, { enabled -> if (input != InputSource.WIFI) { wifiOutputEnabled = enabled; wifiActive = configureWifiForCurrentRoute(); syncEngine() } }, channelPairs, channelPair, { channelPair = it; syncEngine() }, routeNotice)
+            RoutingPanel2(
+                input, { selectInput(it) }, output, { selectOutput(it) },
+                systemInputDevices, systemInputDeviceKey, { systemInputDeviceKey = it; syncEngine() },
+                systemOutputDevices, systemOutputDeviceKey, { systemOutputDeviceKey = it; syncEngine() },
+                usbHostDevices, usbInputDeviceKey, { selectUsbDevice(it, true) },
+                usbOutputDeviceKey, { selectUsbDevice(it, false) },
+                wifiOutputEnabled, { enabled -> if (input != InputSource.WIFI) { wifiOutputEnabled = enabled; wifiActive = configureWifiForCurrentRoute(); syncEngine() } },
+                channelPairs, channelPair, { channelPair = it; syncEngine() }, routeNotice
+            )
             if (input == InputSource.TEST_TONE) TonePanel(toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevelDb, { selected -> toneWaveform = selected; when (selected) { 4 -> { toneFrequency = 20f; toneFrequency2 = 20_000f }; 6 -> { toneFrequency = 19_000f; toneFrequency2 = 20_000f }; else -> Unit } }, { toneMusic = it }, { toneChannels = it }, { toneFrequency = it }, { toneFrequency2 = it }, { toneDurationSeconds = it }, { toneClickIntervalMs = it }, { toneLevelDb = it })
             EnginePanelWithIoRates(rate, { rate = it; syncEngine() }, outputRate, { outputRate = it; syncEngine() }, buffer, { buffer = it; syncEngine() }, running)
             if (input == InputSource.BUILT_IN || input == InputSource.USB) {
@@ -1229,8 +1284,10 @@ private fun limiterReleaseStatus(valueMs: Float): String = if (valueMs >= 1000f)
     selectedSystemOutput: String,
     onSystemOutput: (String) -> Unit,
     usbHostDevices: List<AudioDeviceChoice>,
-    selectedUsbHostDevice: String,
-    onUsbHostDevice: (String) -> Unit,
+    selectedUsbInputDevice: String,
+    onUsbInputDevice: (String) -> Unit,
+    selectedUsbOutputDevice: String,
+    onUsbOutputDevice: (String) -> Unit,
     wifiOutput: Boolean,
     onWifiOutput: (Boolean) -> Unit,
     channelPairs: List<ChannelPair>,
@@ -1247,7 +1304,7 @@ private fun limiterReleaseStatus(valueMs: Float): String = if (valueMs >= 1000f)
                 DeviceChoiceRow("输入设备", systemInputDevices, selectedSystemInput, onSystemInput)
             }
             if (input == InputSource.USB) {
-                DeviceChoiceRow("USB Host 设备", usbHostDevices, selectedUsbHostDevice, onUsbHostDevice)
+                DeviceChoiceRow("USB 输入设备", usbHostDevices, selectedUsbInputDevice, onUsbInputDevice)
                 Text("输入通道对", color = Muted, fontSize = 12.sp)
                 ChoiceRow(channelPairs, channelPairs.firstOrNull { it.index == selectedPair } ?: channelPairs.first()) { onPair(it.index) }
                 Text("USB 多通道以所选立体声通道对进入 DSP。", color = Muted, fontSize = 11.sp)
@@ -1257,8 +1314,10 @@ private fun limiterReleaseStatus(valueMs: Float): String = if (valueMs >= 1000f)
             if (output == OutputSource.SPEAKER) {
                 DeviceChoiceRow("输出设备", systemOutputDevices, selectedSystemOutput, onSystemOutput)
             }
-            if (output == OutputSource.USB && input != InputSource.USB) {
-                DeviceChoiceRow("USB Host 设备", usbHostDevices, selectedUsbHostDevice, onUsbHostDevice)
+            if (output == OutputSource.USB) {
+                DeviceChoiceRow("USB 输出设备", usbHostDevices, selectedUsbOutputDevice, onUsbOutputDevice)
+                if (input == InputSource.USB)
+                    Text("输入、输出可选择不同 USB 设备；建议开启输入设备时钟校正。", color = Muted, fontSize = 11.sp)
             }
             if (output == OutputSource.BLUETOOTH) Text("蓝牙通常带来 150–200 ms 延迟，建议使用有线或 USB。", color = Amber, fontSize = 11.sp)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {

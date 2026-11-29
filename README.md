@@ -17,7 +17,7 @@ Android 低延迟实时音频处理与路由工具，支持本机 DSP、USB Audi
   - 可调抖动缓冲和动态缓冲目标
   - 接收端基于 BUFFER 深度的音频时钟漂移校正
   - 校正幅度可调：1-200 ppm
-- USB Audio / USB Host 音频设备支持
+- USB Audio / USB Host 音频设备支持：输入、输出可分别选择不同 USB 设备，同一设备共用连接
 - 实时 DSP 处理链
   - 动态多段图形参数均衡器：自由添加 / 删除节点，可拖动频响曲线，支持峰值、高通、低通、陷波、带通、低搁架和高搁架
   - 谐波激励器：独立非线性支路，支持处理起点、驱动、添加量、高频上限、奇偶混合和输出增益，4× 过采样抗混叠
@@ -27,6 +27,14 @@ Android 低延迟实时音频处理与路由工具，支持本机 DSP、USB Audi
 - 测试音源、波形和电平监视
 - 音频干声 / 湿声录音
 - Jetpack Compose 用户界面
+
+### USB 输入 / 输出设备
+
+在控制台路由面板分别选择“USB 输入设备”和“USB 输出设备”，可使用同一台声卡，也可将设备 A 的输入经 DSP 送到设备 B 的输出。两侧设为自动选择时仍使用同一台默认 USB 声卡；旧版保存的 USB 设备会自动应用到两侧。
+
+两个不同设备需要分别授予 USB 访问权限，并提供所需方向的音频接口。选用不同设备时，建议开启“输入设备时钟校正”，以输出时钟为基准补偿输入采样时钟偏差。当前仅支持一路立体声输入和一路立体声输出，不支持多设备混音或同时向多台 USB 设备输出。
+
+某侧设备断开时，该侧暂回退到系统音频，恢复连接后自动尝试切回。同型号设备重连后若无法唯一对应，需要重新选择，避免将原本独立的输入、输出误合并到一台设备。双设备启动失败时会报告错误，不会静默改用另一台 USB 声卡。双设备组合仍需实机验证供电、格式、带宽及长时间运行稳定性。
 
 ## 技术栈
 
@@ -142,7 +150,7 @@ Android low-latency real-time audio processing and routing tool with built-in DS
   - Configurable jitter buffer and dynamic buffer target
   - Receiver-side audio clock drift correction based on buffer depth
   - Adjustable correction limit from 1 to 200 ppm
-- USB Audio / USB Host device support
+- USB Audio / USB Host device support with independent input/output device selection and shared connections when both use the same device
 - Real-time DSP chain
   - Dynamic multiband graphical parametric equalizer with freely added/removed nodes, draggable responses, bell, high/low-pass, notch, band-pass, and high/low-shelf filters
   - Harmonic exciter with selectable high-frequency processing, drive, additive amount, tone, even/odd blend and output gain; 4× oversampling and anti-alias filtering

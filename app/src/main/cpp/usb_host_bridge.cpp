@@ -56,7 +56,7 @@ private:
 
 class UsbHostAudio {
 public:
-    UsbHostAudio(int fd, int processingRate, int inputRate, int inputBitDepth,
+    UsbHostAudio(int inputFd, int outputFd, int processingRate, int inputRate, int inputBitDepth,
                  int outputRate, int outputBitDepth, bool in, bool out, int outputMaxBufferMs,
                  int processingFrames, int inputBurstPackets, int outputBurstPackets)
         : processingRate_(processingRate), inputRate_(inputRate), inputBitDepth_(inputBitDepth),
@@ -67,13 +67,20 @@ public:
         processingFrames_ = std::max(1, processingFrames);
         outputMaxBufferMs_.store(std::clamp(outputMaxBufferMs, 5, 200), std::memory_order_relaxed);
         context_ = uac::uac_context::create();
-        device_ = context_->wrap(fd);
-        USB_HOST_LOGI("USB device opened vid=0x%04x pid=0x%04x name=%s",
-                      device_->get_device()->get_vid(), device_->get_device()->get_pid(),
-                      device_->get_name().c_str());
-        if (in) startInput(inputRate_);
-        if (out) startOutput(outputRate_);
-        if ((in && !inputStream_) || (out && !outputStream_)) throw std::runtime_error("requested USB audio route/format not found");
+        if (in) device_ = context_->wrap(inputFd);
+        if (out) outputDevice_ = in && inputFd == outputFd ? device_ : context_->wrap(outputFd);
+        USB_HOST_LOGI("USB input fd=%d, output fd=%d, shared=%d", in ? inputFd : -1,
+                      out ? outputFd : -1, in && out && device_ == outputDevice_);
+        try {
+            if (in) startInput(inputRate_);
+            if (out) startOutput(outputRate_);
+            if ((in && !inputStream_) || (out && !outputStream_)) throw std::runtime_error("requested USB audio route/format not found");
+        } catch (...) {
+            stopping_.store(true, std::memory_order_release);
+            outputStream_.reset();
+            inputStream_.reset();
+            throw;
+        }
         USB_HOST_LOGI("USB Host audio started input=%d output=%d, processing=%d Hz, input=%d/%d-bit output=%d/%d-bit, output buffer target=%u/max=%u frames, burst=%d/%d",
                       inputStream_ != nullptr, outputStream_ != nullptr, processingRate_,
                       inputRate_, inputBitDepth_, outputRate_, outputBitDepth_,
@@ -82,7 +89,7 @@ public:
     }
     ~UsbHostAudio() {
         stopping_.store(true, std::memory_order_release);
-        outputStream_.reset(); inputStream_.reset(); device_.reset(); context_.reset();
+        outputStream_.reset(); inputStream_.reset(); outputDevice_.reset(); device_.reset(); context_.reset();
     }
 
     int read(float *dst, int frames) {
@@ -187,7 +194,7 @@ public:
     bool setVolumePercent(int percent) {
         if (!outputRoute_) return false;
         if (!volumeRangeValid_) {
-            if (!device_->get_feature_master_volume_range(*outputRoute_, &volumeMin_, &volumeMax_, &volumeRes_)) {
+            if (!outputDevice_->get_feature_master_volume_range(*outputRoute_, &volumeMin_, &volumeMax_, &volumeRes_)) {
                 USB_HOST_LOGE("USB output volume control is not available");
                 return false;
             }
@@ -207,7 +214,7 @@ public:
         }
         const int32_t raw = static_cast<int32_t>(value);
         if (volumeRawValid_ && raw == volumeRaw_) return true;
-        const bool ok = device_->set_feature_master_volume(*outputRoute_, raw);
+        const bool ok = outputDevice_->set_feature_master_volume(*outputRoute_, raw);
         if (!ok) USB_HOST_LOGE("USB output volume SET_CUR failed percent=%d", p);
         else {
             volumeRaw_ = raw;
@@ -336,10 +343,10 @@ private:
         USB_HOST_LOGI("USB input actual format=%u Hz/%u-bit/%u ch, subframe=%u B",inputSampleRate_,inputBitResolution_,inputChannels_,cfg->bSubframeSize);
     }
     void startOutput(int rate){
-        auto routes=device_->get_device()->query_audio_routes(uac::UAC_TERMINAL_USB_STREAMING,uac::UAC_TERMINAL_ANY);
+        auto routes=outputDevice_->get_device()->query_audio_routes(uac::UAC_TERMINAL_USB_STREAMING,uac::UAC_TERMINAL_ANY);
         if(routes.empty()){ USB_HOST_LOGE("USB output: no audio route found"); return; }
         outputRoute_ = &routes.front().get();
-        const auto&si=device_->get_device()->get_stream_interface(routes.front().get());
+        const auto&si=outputDevice_->get_device()->get_stream_interface(routes.front().get());
         auto cfg=findCompatibleConfig(si, 2, rate, outputBitDepth_);
         if(!cfg) cfg=findCompatibleConfig(si, 1, rate, outputBitDepth_);
         if(!cfg) { USB_HOST_LOGE("USB output: no compatible PCM format requested=%d Hz/%d-bit", rate, outputBitDepth_); return; }
@@ -357,7 +364,7 @@ private:
         USB_HOST_LOGI("USB output timing packetFrames<=%u intervalUs=%u endpointCapacity=%u bytes",
                       packetFrames, packetIntervalUs, cfg->wMaxPacketSize);
         updateOutputBufferFrames();
-        outputStream_=device_->start_streaming(si,*cfg,[this,bytes,ch](uint8_t*d,uint n){onOutput(d,n,bytes,ch);},outputBurstPackets_);
+        outputStream_=outputDevice_->start_streaming(si,*cfg,[this,bytes,ch](uint8_t*d,uint n){onOutput(d,n,bytes,ch);},outputBurstPackets_);
         USB_HOST_LOGI("USB output actual format=%u Hz/%u-bit/%u ch, subframe=%u B",outputSampleRate_,outputBitResolution_,outputChannels_,cfg->bSubframeSize);
     }
     static std::unique_ptr<const uac::uac_audio_config_uncompressed> findCompatibleConfig(
@@ -402,11 +409,12 @@ private:
         }
         return nullptr;
     }
+    std::shared_ptr<uac::uac_device_handle> outputDevice_;
     void updateOutputBufferFrames(){if(outputTransferFrames_<=0)return;int maxMs=std::clamp(outputMaxBufferMs_.load(),5,200);uint32_t maxFrames=std::max<uint32_t>({(uint32_t)outputTransferFrames_,(uint32_t)processingFrames_,(uint32_t)((processingRate_*maxMs+999)/1000)});maxFrames=std::min<uint32_t>(maxFrames,kRingFrames);uint32_t prefill=std::max<uint32_t>({maxFrames/2u,(uint32_t)outputTransferFrames_,(uint32_t)processingFrames_});if(prefill>maxFrames)prefill=maxFrames;outputPrerollFrames_.store(prefill);outputMaxPrerollFrames_.store(maxFrames);}
     std::shared_ptr<uac::uac_context> context_;std::shared_ptr<uac::uac_device_handle> device_;std::shared_ptr<uac::uac_stream_handle> inputStream_,outputStream_;const uac::uac_audio_route *outputRoute_=nullptr;bool volumeRangeValid_=false,volumeRawValid_=false;int32_t volumeMin_=0,volumeMax_=0,volumeRes_=0,volumeRaw_=0;std::atomic<bool> stopping_{false};int processingRate_=48000,inputRate_=48000,inputBitDepth_=16,outputRate_=48000,outputBitDepth_=16,inputBurstPackets_=8,outputBurstPackets_=8,outputTransferFrames_=0,processingFrames_=256;double inputResamplePhase_=0.0,outputResamplePhase_=0.0;std::vector<float> inputRing_,outputRing_;std::atomic<uint32_t> inputRead_{0},inputWrite_{0},outputRead_{0},outputWrite_{0};std::atomic<int> inputMaxBufferMs_{20},outputMaxBufferMs_{50};std::atomic<uint32_t> outputPrerollFrames_{1},outputMaxPrerollFrames_{1};std::atomic<bool> outputPrimed_{false},outputHasData_{false},outputDitherEnabled_{true};uint32_t outputDitherState_[2]={0x13579BDFu,0x2468ACE1u};std::atomic<uint64_t> inputRingOverruns_{0},inputBufferClears_{0},outputRingOverruns_{0},outputUnderruns_{0},outputBufferClears_{0},inputCallbackMaxUs_{0},outputCallbackMaxUs_{0};uint32_t inputSampleRate_=0,outputSampleRate_=0;uint8_t inputBitResolution_=0,inputChannels_=0,outputBitResolution_=0,outputChannels_=0;
 };
 }
-extern "C" usb_host_audio_t usb_host_audio_start(int fd,int processingRate,int inputRate,int inputBitDepth,int outputRate,int outputBitDepth,int in,int out,int maxMs,int processingFrames,int inputBurst,int outputBurst){try{return new UsbHostAudio(fd,processingRate,inputRate,inputBitDepth,outputRate,outputBitDepth,in!=0,out!=0,maxMs,processingFrames,inputBurst,outputBurst);}catch(const std::exception&e){USB_HOST_LOGE("USB Host audio start failed: %s",e.what());return nullptr;}catch(...){USB_HOST_LOGE("USB Host audio start failed");return nullptr;}}
+extern "C" usb_host_audio_t usb_host_audio_start(int inputFd,int outputFd,int processingRate,int inputRate,int inputBitDepth,int outputRate,int outputBitDepth,int in,int out,int maxMs,int processingFrames,int inputBurst,int outputBurst){try{return new UsbHostAudio(inputFd,outputFd,processingRate,inputRate,inputBitDepth,outputRate,outputBitDepth,in!=0,out!=0,maxMs,processingFrames,inputBurst,outputBurst);}catch(const std::exception&e){USB_HOST_LOGE("USB Host audio start failed: %s",e.what());return nullptr;}catch(...){USB_HOST_LOGE("USB Host audio start failed");return nullptr;}}
 extern "C" int usb_host_audio_read(usb_host_audio_t a,float*d,int n){return a?static_cast<UsbHostAudio*>(a)->read(d,n):0;}
 extern "C" int usb_host_audio_write(usb_host_audio_t a,const float*d,int n){return a?static_cast<UsbHostAudio*>(a)->write(d,n):0;}
 extern "C" void usb_host_audio_configure_output_buffer(usb_host_audio_t a,int maxMs){if(a)static_cast<UsbHostAudio*>(a)->configureOutputBuffer(maxMs);}

@@ -12,6 +12,7 @@ import android.media.AudioDeviceCallback
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.provider.MediaStore
 import android.os.Environment
@@ -65,9 +66,12 @@ class AudioEngine(private val context: Context) {
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> scheduleRouteRefresh()
                 usbAutoPermissionAction -> {
+                    usbPermissionPendingDeviceName = null
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && isRunning) {
-                        routeHandler.removeCallbacks(routeRestart)
-                        routeHandler.post(routeRestart)
+                        if (!requestUsbHostPermissionIfNeeded()) {
+                            routeHandler.removeCallbacks(routeRestart)
+                            routeHandler.post(routeRestart)
+                        }
                     } else scheduleRouteRefresh()
                 }
             }
@@ -97,12 +101,17 @@ class AudioEngine(private val context: Context) {
         private set
     @Volatile var systemInputDeviceKey = SYSTEM_DEVICE_BUILTIN_INPUT
     @Volatile var systemOutputDeviceKey = SYSTEM_DEVICE_BUILTIN_OUTPUT
-    @Volatile var usbHostDeviceKey = USB_HOST_DEVICE_AUTO
+    @Volatile var usbInputDeviceKey = USB_HOST_DEVICE_AUTO
+    @Volatile var usbOutputDeviceKey = USB_HOST_DEVICE_AUTO
     @Volatile var deviceSwitchInProgress = false
         private set
     private var lastWorkingSystemInputDeviceKey = SYSTEM_DEVICE_BUILTIN_INPUT
     private var lastWorkingSystemOutputDeviceKey = SYSTEM_DEVICE_BUILTIN_OUTPUT
-    private var lastWorkingUsbHostDeviceKey = USB_HOST_DEVICE_AUTO
+    private var lastWorkingUsbInputDeviceKey = USB_HOST_DEVICE_AUTO
+    private var lastWorkingUsbOutputDeviceKey = USB_HOST_DEVICE_AUTO
+    private var observedUsbInputDeviceName: String? = null
+    private var observedUsbOutputDeviceName: String? = null
+    private var usbPermissionPendingDeviceName: String? = null
     @Volatile var toneWaveform = 0
     @Volatile var toneMusic = 0
     @Volatile var toneChannels = 0
@@ -151,7 +160,7 @@ class AudioEngine(private val context: Context) {
     @Volatile var lastError: String? = null; private set
     private data class RecordingTarget(val dryUri: android.net.Uri?, val wetUri: android.net.Uri?, val dryPfd: ParcelFileDescriptor, val wetPfd: ParcelFileDescriptor)
     private var recordingTarget: RecordingTarget? = null
-    private var usbConnection: UsbDeviceConnection? = null
+    private val usbConnections = UsbHostConnections<UsbDeviceConnection> { it.close() }
     private fun socketErrorText(error: Int): String = when (error) {
         13 -> "权限不足"
         98 -> "地址或端口已被占用"
@@ -328,12 +337,13 @@ class AudioEngine(private val context: Context) {
             routeHandler.post(routeRestart)
         }
     }
-    fun configureDeviceSelection(inputKey: String, outputKey: String, usbKey: String) {
+    fun configureDeviceSelection(inputKey: String, outputKey: String, usbInputKey: String, usbOutputKey: String) {
         val changed = systemInputDeviceKey != inputKey ||
-            systemOutputDeviceKey != outputKey || usbHostDeviceKey != usbKey
+            systemOutputDeviceKey != outputKey || usbInputDeviceKey != usbInputKey || usbOutputDeviceKey != usbOutputKey
         systemInputDeviceKey = inputKey
         systemOutputDeviceKey = outputKey
-        usbHostDeviceKey = usbKey
+        usbInputDeviceKey = usbInputKey
+        usbOutputDeviceKey = usbOutputKey
         if (changed && isRunning) {
             routeNotice = "正在切换音频设备"
             routeHandler.removeCallbacks(routeRestart)
@@ -446,31 +456,40 @@ class AudioEngine(private val context: Context) {
             else -> devices.firstOrNull { systemAudioDeviceKey(it) == systemOutputDeviceKey }
         }
     }
-    private fun selectedUsbAudioDevice() = findUsbAudioDevice(
-        context.getSystemService(Context.USB_SERVICE) as UsbManager,
-        usbHostDeviceKey
-    )
+    private fun selectedUsbAudioDevices(): Pair<UsbDevice?, UsbDevice?> {
+        val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+        val inputDevice = if (inputSource == InputSource.USB) findUsbAudioDevice(manager, usbInputDeviceKey) else null
+        val outputDevice = if (outputSource == OutputSource.USB) findUsbAudioDevice(manager, usbOutputDeviceKey) else null
+        return UsbHostDeviceSelection(usbInputDeviceKey, usbOutputDeviceKey).resolve(inputDevice, outputDevice, ::usbHostDeviceKey)
+    }
     private fun requestUsbHostPermissionIfNeeded(): Boolean {
         if (!isRunning || (inputSource != InputSource.USB && outputSource != OutputSource.USB)) return false
         val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        val device = selectedUsbAudioDevice() ?: return false
-        if (manager.hasPermission(device)) return false
+        val (inputDevice, outputDevice) = selectedUsbAudioDevices()
+        val devices = listOfNotNull(inputDevice, outputDevice).distinctBy { it.deviceName }
+        val device = devices.firstOrNull { !manager.hasPermission(it) } ?: return false
+        if (usbPermissionPendingDeviceName != null &&
+            manager.deviceList.values.any { it.deviceName == usbPermissionPendingDeviceName }) return true
+        usbPermissionPendingDeviceName = null
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
             if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val permissionIntent = PendingIntent.getBroadcast(
             context, 1001, Intent(usbAutoPermissionAction).setPackage(context.packageName), flags
         )
-        manager.requestPermission(device, permissionIntent)
-        return true
+        usbPermissionPendingDeviceName = device.deviceName
+        return runCatching { manager.requestPermission(device, permissionIntent); true }.getOrElse {
+            usbPermissionPendingDeviceName = null
+            routeNotice = "无法申请 USB 音频设备授权"
+            false
+        }
     }
-    private fun openUsbHostConnection(): Int {
-        usbConnection?.close()
-        usbConnection = null
+    private fun openUsbHostConnection(device: UsbDevice?): Int {
+        if (device == null) return -1
         val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        val device = selectedUsbAudioDevice() ?: return -1
         if (!manager.hasPermission(device)) return -1
-        val connection = manager.openDevice(device) ?: return -1
-        usbConnection = connection
+        val connection = runCatching {
+            usbConnections.open(device.deviceName) { manager.openDevice(device) }
+        }.getOrNull() ?: return -1
         return connection.fileDescriptor
     }
     private fun bluetoothOutputDevice(): AudioDeviceInfo? {
@@ -525,16 +544,20 @@ class AudioEngine(private val context: Context) {
         if (!isRunning) return@Runnable
         val inputId = when (inputSource) {
             InputSource.BUILT_IN -> resolveSystemInputDevice()?.id ?: -1
-            InputSource.USB -> if (selectedUsbAudioDevice() != null) -3 else -1
+            InputSource.USB -> activeInputDeviceId
             else -> -1
         }
         val outputId = when (outputSource) {
             OutputSource.SPEAKER -> resolveSystemOutputDevice()?.id ?: -1
-            OutputSource.USB -> if (selectedUsbAudioDevice() != null) -4 else -1
+            OutputSource.USB -> activeOutputDeviceId
             OutputSource.BLUETOOTH -> bluetoothOutputDevice()?.id ?: -1
             else -> -1
         }
-        if (inputId != activeInputDeviceId || outputId != activeOutputDeviceId) restartStreamsForRouteChange()
+        val (usbInputDevice, usbOutputDevice) = selectedUsbAudioDevices()
+        val usbInputChanged = inputSource == InputSource.USB && usbInputDevice?.deviceName != observedUsbInputDeviceName
+        val usbOutputChanged = outputSource == OutputSource.USB && usbOutputDevice?.deviceName != observedUsbOutputDeviceName
+        if (inputId != activeInputDeviceId || outputId != activeOutputDeviceId || usbInputChanged || usbOutputChanged)
+            restartStreamsForRouteChange()
     }
     private val routeRestart = Runnable { if (isRunning) restartStreamsForRouteChange() }
     private val deviceRecovery = Runnable {
@@ -688,14 +711,16 @@ class AudioEngine(private val context: Context) {
 
         val failedInputKey = systemInputDeviceKey
         val failedOutputKey = systemOutputDeviceKey
-        val failedUsbKey = usbHostDeviceKey
+        val failedUsbInputKey = usbInputDeviceKey
+        val failedUsbOutputKey = usbOutputDeviceKey
         val selectionChanged = failedInputKey != lastWorkingSystemInputDeviceKey ||
             failedOutputKey != lastWorkingSystemOutputDeviceKey ||
-            failedUsbKey != lastWorkingUsbHostDeviceKey
+            failedUsbInputKey != lastWorkingUsbInputDeviceKey || failedUsbOutputKey != lastWorkingUsbOutputDeviceKey
         if (selectionChanged) {
             systemInputDeviceKey = lastWorkingSystemInputDeviceKey
             systemOutputDeviceKey = lastWorkingSystemOutputDeviceKey
-            usbHostDeviceKey = lastWorkingUsbHostDeviceKey
+            usbInputDeviceKey = lastWorkingUsbInputDeviceKey
+            usbOutputDeviceKey = lastWorkingUsbOutputDeviceKey
             routeNotice = "设备切换失败，正在恢复之前的设备"
             // Some Android audio HALs return AAUDIO_ERROR_INTERNAL when a
             // device is reopened immediately after a failed route switch.
@@ -731,9 +756,12 @@ class AudioEngine(private val context: Context) {
             OutputSource.BLUETOOTH -> prepareBluetoothRoute()
             else -> -1
         }
-        val usbPresent = selectedUsbAudioDevice() != null
-        if ((inputSource == InputSource.USB || outputSource == OutputSource.USB) && !usbPresent)
-            lastError = "所选 USB 声卡未连接，暂回退到系统音频；设备恢复后会自动切回"
+        val (usbInputDevice, usbOutputDevice) = selectedUsbAudioDevices()
+        observedUsbInputDeviceName = usbInputDevice?.deviceName
+        observedUsbOutputDeviceName = usbOutputDevice?.deviceName
+        if ((inputSource == InputSource.USB && usbInputDevice == null) ||
+            (outputSource == OutputSource.USB && usbOutputDevice == null))
+            lastError = "所选 USB 输入或输出设备未连接，缺失的一侧暂回退到系统音频；设备恢复后会自动切回"
         if (inputSource == InputSource.BUILT_IN && systemInputDeviceKey != SYSTEM_DEVICE_DEFAULT && inputDeviceId < 0)
             lastError = "所选系统输入设备未连接，暂使用系统默认输入"
         if (outputSource == OutputSource.SPEAKER && systemOutputDeviceKey != SYSTEM_DEVICE_DEFAULT && outputDeviceId < 0)
@@ -742,21 +770,35 @@ class AudioEngine(private val context: Context) {
         val useNetworkInput = inputSource == InputSource.WIFI && networkRole == 2 && !wifiFallbackActive
         val requestedUsbInputHost = inputSource == InputSource.USB
         val requestedUsbOutputHost = outputSource == OutputSource.USB
-        val usbFd = if (requestedUsbInputHost || requestedUsbOutputHost) openUsbHostConnection() else -1
-        val usbInputHost = requestedUsbInputHost && usbFd >= 0
-        val usbOutputHost = requestedUsbOutputHost && usbFd >= 0
+        usbConnections.close()
+        val usbInputFd = openUsbHostConnection(usbInputDevice)
+        val usbOutputFd = openUsbHostConnection(usbOutputDevice)
+        if ((usbInputDevice != null && usbInputFd < 0) || (usbOutputDevice != null && usbOutputFd < 0)) {
+            usbConnections.close()
+            clearBluetoothRoute()
+            lastError = "无法打开所选 USB 输入或输出设备，请检查设备授权和连接"
+            return
+        }
+        var usbInputHost = requestedUsbInputHost && usbInputFd >= 0
+        var usbOutputHost = requestedUsbOutputHost && usbOutputFd >= 0
         val enableOutput = outputSource != OutputSource.NONE
         val inputPreset = if (inputSource == InputSource.BUILT_IN) builtInMicSource.preset else 0
-        var started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, nativeInputChannels, inputPair, useNetworkInput, usbFd, usbInputHost, usbOutputHost, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
-        if (!started && usbFd >= 0) {
-            usbConnection?.close()
-            usbConnection = null
+        var started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, nativeInputChannels, inputPair, useNetworkInput, usbInputFd, usbOutputFd, usbInputHost, usbOutputHost, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
+        if (!started && (usbInputFd >= 0 || usbOutputFd >= 0)) {
+            usbConnections.close()
+            if (usbInputFd >= 0 && usbOutputFd >= 0 && usbInputFd != usbOutputFd) {
+                clearBluetoothRoute()
+                lastError = "无法启动所选的两个 USB 音频设备，请检查输入/输出能力及音频格式"
+                return
+            }
+            usbInputHost = false
+            usbOutputHost = false
             lastError = "USB Host 格式不可用，正在回退到系统 USB 音频"
-            started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, nativeInputChannels, inputPair, useNetworkInput, -1, false, false, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
+            started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, nativeInputChannels, inputPair, useNetworkInput, -1, -1, false, false, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
         }
         if (!started && inputSource == InputSource.USB && nativeInputChannels == 2) {
             // Keep USB usable on devices whose driver rejects a stereo AAudio request.
-            started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, 1, inputPair, useNetworkInput, -1, false, false, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
+            started = NativeAudio.start(sampleRate, outputSampleRate, bufferFrames, inputDeviceId, outputDeviceId, enableOutput, 1, inputPair, useNetworkInput, -1, -1, false, false, usbInputBitDepth, usbOutputBitDepth, usbInputBurstPackets, usbOutputBurstPackets, inputPreset)
             if (started) lastError = "USB 输入驱动拒绝立体声，已回退为单声道"
         }
         if (started) {
@@ -767,7 +809,8 @@ class AudioEngine(private val context: Context) {
         if (isRunning) {
             lastWorkingSystemInputDeviceKey = systemInputDeviceKey
             lastWorkingSystemOutputDeviceKey = systemOutputDeviceKey
-            lastWorkingUsbHostDeviceKey = usbHostDeviceKey
+            lastWorkingUsbInputDeviceKey = usbInputDeviceKey
+            lastWorkingUsbOutputDeviceKey = usbOutputDeviceKey
             activeInputDeviceId = if (usbInputHost) -3 else inputDeviceId
             activeOutputDeviceId = if (usbOutputHost) -4 else outputDeviceId
             usbOutputHostActive = NativeAudio.routeInfo().getOrElse(1) { -1 } == -4
@@ -785,7 +828,9 @@ class AudioEngine(private val context: Context) {
         val actualInput = actual.getOrElse(0) { -1 }
         val actualOutput = actual.getOrElse(1) { -1 }
         val actualInputChannels = actual.getOrElse(2) { -1 }
-        val selectedUsbPresent = selectedUsbAudioDevice() != null
+        val (usbInputDevice, usbOutputDevice) = selectedUsbAudioDevices()
+        val selectedUsbInputPresent = usbInputDevice != null
+        val selectedUsbOutputPresent = usbOutputDevice != null
         val systemInputId = if (inputSource == InputSource.BUILT_IN) resolveSystemInputDevice()?.id ?: -1 else -1
         val systemOutputId = if (outputSource == OutputSource.SPEAKER) resolveSystemOutputDevice()?.id ?: -1 else -1
         val bluetoothOutputId = if (outputSource == OutputSource.BLUETOOTH) bluetoothOutputDevice()?.id ?: -1 else -1
@@ -796,12 +841,12 @@ class AudioEngine(private val context: Context) {
         if (wifiError.isNullOrBlank() && inputSource == InputSource.WIFI && wifiFallbackActive) warnings += "Wi-Fi 输入暂无数据，当前使用默认麦克风并等待恢复"
         if (inputSource == InputSource.BUILT_IN && systemInputDeviceKey != SYSTEM_DEVICE_DEFAULT && systemInputId < 0) warnings += "所选输入设备未连接，当前使用系统默认输入"
         else if (inputSource == InputSource.BUILT_IN && systemInputId >= 0 && actualInput != systemInputId) warnings += "所选输入设备未生效（实际设备 ID=$actualInput）"
-        if (inputSource == InputSource.USB && !selectedUsbPresent) warnings += "所选 USB 声卡已断开，当前使用系统默认输入；重新插入后将自动切回"
+        if (inputSource == InputSource.USB && !selectedUsbInputPresent) warnings += "所选 USB 输入设备已断开，当前使用系统默认输入；重新插入后将自动切回"
         else if (inputSource == InputSource.USB && actualInput != -3) warnings += "USB Host 输入未生效，当前使用系统默认输入"
         else if (inputSource == InputSource.USB && actualInputChannels < 2) warnings += "USB 输入已连接但当前仅为单声道（实际通道数=$actualInputChannels）"
         if (outputSource == OutputSource.SPEAKER && systemOutputDeviceKey != SYSTEM_DEVICE_DEFAULT && systemOutputId < 0) warnings += "所选输出设备未连接，当前使用系统默认输出"
         else if (outputSource == OutputSource.SPEAKER && systemOutputId >= 0 && actualOutput != systemOutputId) warnings += "所选输出设备未生效（实际设备 ID=$actualOutput）"
-        if (outputSource == OutputSource.USB && !selectedUsbPresent) warnings += "所选 USB 声卡已断开，当前使用系统默认输出；重新插入后将自动切回"
+        if (outputSource == OutputSource.USB && !selectedUsbOutputPresent) warnings += "所选 USB 输出设备已断开，当前使用系统默认输出；重新插入后将自动切回"
         else if (outputSource == OutputSource.USB && actualOutput != -4) warnings += "USB Host 输出未生效，当前使用系统默认输出"
         if (outputSource == OutputSource.BLUETOOTH && bluetoothOutputId < 0) warnings += "蓝牙输出已断开，当前使用系统默认输出；设备恢复后将自动重连"
         else if (outputSource == OutputSource.BLUETOOTH && actualOutput != bluetoothOutputId) warnings += "蓝牙输出未生效，正在自动重连"
@@ -862,7 +907,7 @@ class AudioEngine(private val context: Context) {
         }
         recordingTarget = null
     }
-    fun stop() { if (isRecording) setRecording(false); routeHandler.removeCallbacks(routeRestart); routeHandler.removeCallbacks(routeRefresh); routeHandler.removeCallbacks(deviceRecovery); routeHandler.removeCallbacks(wifiHealthMonitor); routeHandler.removeCallbacks(bluetoothRouteMonitor); NativeAudio.stop(); releaseWifiLowLatencyLock(); usbConnection?.close(); usbConnection = null; clearBluetoothRoute(); activeInputDeviceId = -1; activeOutputDeviceId = -1; usbOutputHostActive = false; deviceSwitchInProgress = false; observedBluetoothDeviceId = Int.MIN_VALUE; bluetoothRetryCount = 0; nextBluetoothRetryAtMs = 0L; isRecording = false; isRunning = false }
+    fun stop() { if (isRecording) setRecording(false); routeHandler.removeCallbacks(routeRestart); routeHandler.removeCallbacks(routeRefresh); routeHandler.removeCallbacks(deviceRecovery); routeHandler.removeCallbacks(wifiHealthMonitor); routeHandler.removeCallbacks(bluetoothRouteMonitor); NativeAudio.stop(); releaseWifiLowLatencyLock(); usbConnections.close(); clearBluetoothRoute(); activeInputDeviceId = -1; activeOutputDeviceId = -1; usbOutputHostActive = false; deviceSwitchInProgress = false; observedUsbInputDeviceName = null; observedUsbOutputDeviceName = null; observedBluetoothDeviceId = Int.MIN_VALUE; bluetoothRetryCount = 0; nextBluetoothRetryAtMs = 0L; isRecording = false; isRunning = false }
     fun applyEffects(settings: EffectSettings) {
         dspEnabled = settings.dspEnabled
         eqEnabled = settings.eqEnabled
