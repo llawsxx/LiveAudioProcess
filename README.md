@@ -25,7 +25,7 @@ Android 低延迟实时音频处理与路由工具，支持本机 DSP、USB Audi
   - Limiter
   - Loudness processing
 - 测试音源、波形和电平监视
-- 音频干声 / 湿声录音
+- 音频干声 / 湿声录音，可选 16 / 24-bit 整数 PCM 或 32-bit Float WAV
 - Jetpack Compose 用户界面
 
 ### USB 输入 / 输出设备
@@ -35,6 +35,16 @@ Android 低延迟实时音频处理与路由工具，支持本机 DSP、USB Audi
 两个不同设备需要分别授予 USB 访问权限，并提供所需方向的音频接口。选用不同设备时，建议开启“输入设备时钟校正”，以输出时钟为基准补偿输入采样时钟偏差。当前仅支持一路立体声输入和一路立体声输出，不支持多设备混音或同时向多台 USB 设备输出。
 
 某侧设备断开时，该侧暂回退到系统音频，恢复连接后自动尝试切回。同型号设备重连后若无法唯一对应，需要重新选择，避免将原本独立的输入、输出误合并到一台设备。双设备启动失败时会报告错误，不会静默改用另一台 USB 声卡。双设备组合仍需实机验证供电、格式、带宽及长时间运行稳定性。
+
+### 录音
+
+控制台“录音格式”面板中，DRY 干声与 WET 湿声可分别选择 16-bit PCM、24-bit PCM 或 32-bit Float，设置分别自动保存，录音期间锁定。例如可同时录制 DRY 24-bit PCM 和 WET 32-bit Float；首次使用独立选项时，两路沿用此前共用的格式设置。DRY 和 WET 均为立体声 WAV，文件采样率固定为开始录音时的引擎采样率。32-bit 使用 IEEE Float32 浮点 WAV，保留内部浮点样本及超出 ±1 的有限数值，不在文件写入阶段额外量化或削波；16 / 24-bit 使用整数 PCM，超出满幅时会削波。浮点格式不能恢复音源、采集或 DSP 中已经丢失的精度和已经发生的削波。
+
+USB Host 和系统麦克风的 DRY 在采集回调中直接分流到独立录音队列，位于监听输入队列之前，因此不受监听输入积压清空、监听输入环形缓冲溢出或输出反压导致的监听丢帧影响。WET 继续使用原有实时 DSP，处理完成后、写入监听输出前独立入队，不额外运行第二套 DSP；监听输入丢帧仍会影响 WET。Wi-Fi 和测试音源的 DRY 仍从处理线程取得，不属于采集回调隔离范围。
+
+两路录音队列均按开始录音时的引擎采样率预分配至少 2 秒的帧容量，不会主动清空；后台线程负责格式转换和文件写入。若录音队列满、写入失败或达到标准 RIFF/WAV 约 4 GiB 的大小上限，会停止录音并提示错误，而不是静默跳过音频。采集设备自身断流、USB 传输丢包等发生在分流之前的问题仍无法由录音队列修复。
+
+DRY 保留输入自身的采样时间基准，不跟随监听输出的时钟校正；输入标称采样率与文件采样率不同时，由录音线程独立做标称采样率转换。设备切换后的采样率变化也由录音线程转换到原文件采样率。因此 DRY / WET 不保证逐帧对齐，发生监听清空或时钟漂移时，文件长度也可能不同。
 
 ## 技术栈
 
@@ -158,7 +168,7 @@ Android low-latency real-time audio processing and routing tool with built-in DS
   - Limiter
   - Loudness processing
 - Test tone source, waveform, and level monitoring
-- Dry / wet audio recording
+- Dry / wet audio recording with selectable 16 / 24-bit integer PCM or 32-bit Float WAV
 - Jetpack Compose user interface
 
 ### Technology Stack

@@ -14,7 +14,8 @@ object NativeAudio {
     external fun configureTone(enabled: Boolean, waveform: Int, music: Int, channels: Int, frequency: Float, frequency2: Float, durationSeconds: Float, clickIntervalMs: Float, level: Float)
     external fun levels(): FloatArray
     external fun waveform(): FloatArray
-    external fun startRecordingFd(dryFd: Int, wetFd: Int): Boolean
+    external fun startRecordingFd(dryFd: Int, wetFd: Int, dryBits: Int, wetBits: Int): Boolean
+    external fun recordingError(): Int
     external fun stopRecording()
     external fun configureNetwork(role: Int, transport: Int, codec: Int, sampleRate: Int, bitrate: Int, host: String, port: Int, packetDurationMs: Int, minBufferMs: Int, maxBufferMs: Int, maxHoldMs: Int): Boolean
     external fun configureUsbOutputBuffer(maxBufferMs: Int)

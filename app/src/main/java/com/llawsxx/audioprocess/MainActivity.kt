@@ -281,6 +281,8 @@ private fun LiveAudioProcessApp() {
     var screenAlwaysOn by remember { mutableStateOf(prefs.getBoolean("screenAlwaysOn", false)) }
     var running by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
+    var dryRecordingBitDepth by remember { mutableIntStateOf(prefs.getInt("dryRecordingBitDepth", prefs.getInt("recordingBitDepth", 16)).takeIf { it == 16 || it == 24 || it == 32 } ?: 16) }
+    var wetRecordingBitDepth by remember { mutableIntStateOf(prefs.getInt("wetRecordingBitDepth", prefs.getInt("recordingBitDepth", 16)).takeIf { it == 16 || it == 24 || it == 32 } ?: 16) }
     var input by remember { mutableStateOf(runCatching { InputSource.valueOf(prefs.getString("input", InputSource.BUILT_IN.name)!!) }.getOrDefault(InputSource.BUILT_IN)) }
     var builtInMicSource by remember { mutableStateOf(BuiltInMicSource.fromName(prefs.getString("builtInMicSource", null), Build.VERSION.SDK_INT)) }
     var inputClockCorrectionEnabled by remember { mutableStateOf(prefs.getBoolean("inputClockCorrectionEnabled", true)) }
@@ -801,7 +803,7 @@ private fun LiveAudioProcessApp() {
             },
             onRecordingChange = {
                 if (running) {
-                    engine.setRecording(!recording)
+                    engine.setRecording(!recording, dryRecordingBitDepth, wetRecordingBitDepth)
                     recording = engine.isRecording
                     if (!recording) elapsed = 0
                 }
@@ -879,6 +881,19 @@ private fun LiveAudioProcessApp() {
             )
             if (input == InputSource.TEST_TONE) TonePanel(toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevelDb, { selected -> toneWaveform = selected; when (selected) { 4 -> { toneFrequency = 20f; toneFrequency2 = 20_000f }; 6 -> { toneFrequency = 19_000f; toneFrequency2 = 20_000f }; else -> Unit } }, { toneMusic = it }, { toneChannels = it }, { toneFrequency = it }, { toneFrequency2 = it }, { toneDurationSeconds = it }, { toneClickIntervalMs = it }, { toneLevelDb = it })
             EnginePanelWithIoRates(rate, { rate = it; syncEngine() }, outputRate, { outputRate = it; syncEngine() }, buffer, { buffer = it; syncEngine() }, running)
+            RecordingPanel(
+                dryBits = dryRecordingBitDepth,
+                wetBits = wetRecordingBitDepth,
+                recording = recording,
+                onDryBitDepthChange = { bits ->
+                    dryRecordingBitDepth = bits
+                    prefs.edit().putInt("dryRecordingBitDepth", bits).apply()
+                },
+                onWetBitDepthChange = { bits ->
+                    wetRecordingBitDepth = bits
+                    prefs.edit().putInt("wetRecordingBitDepth", bits).apply()
+                }
+            )
             if (input == InputSource.BUILT_IN || input == InputSource.USB) {
                 InputClockPanel(
                     info = inputClockInfo,

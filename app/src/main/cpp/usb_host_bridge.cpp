@@ -1,4 +1,5 @@
 #include "usb_host_bridge.h"
+#include "audio_recorder.h"
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
@@ -284,14 +285,30 @@ private:
             std::memset(s,0,(size_t)n);
         }
     }
-    void onInput(uint8_t *data,uint len,int bytes,int ch){
+    void onInput(uint8_t *data,uint len,int bytes,int ch,int rate){
         uint64_t begin=now_us(); if(stopping_.load(std::memory_order_acquire))return; int stride=bytes*ch; if(stride<=0)return;
         uint32_t count=(uint32_t)(len/(uint)stride),write=inputWrite_.load(std::memory_order_relaxed),read=inputRead_.load(std::memory_order_acquire),queued=write-read;
         inputClock_.add(count, begin * 1000ull);
-        if(queued>kRingFrames||count>kRingFrames-queued){inputRingOverruns_.fetch_add(1);update_max(inputCallbackMaxUs_,now_us()-begin);return;}
+        bool room = queued <= kRingFrames && count <= kRingFrames - queued;
+        if (!room) inputRingOverruns_.fetch_add(1);
         uint32_t offset=write&kRingMask;
-        for(uint32_t i=0;i<count;++i){const uint8_t*f=data+(size_t)i*stride;uint32_t p=(offset+i)&kRingMask;inputRing_[2u*p]=decode(f,bytes);inputRing_[2u*p+1u]=ch>1?decode(f+bytes,bytes):inputRing_[2u*p];}
-        inputWrite_.store(write+count,std::memory_order_release);update_max(inputCallbackMaxUs_,now_us()-begin);
+        float captured[512];
+        for (uint32_t base = 0; base < count; base += 256u) {
+            uint32_t frames = std::min(256u, count - base);
+            for (uint32_t index = 0; index < frames; ++index) {
+                const uint8_t *frame = data + (size_t)(base + index) * stride;
+                captured[index * 2] = decode(frame, bytes);
+                captured[index * 2 + 1] = ch > 1 ? decode(frame + bytes, bytes) : captured[index * 2];
+                if (room) {
+                    uint32_t position = (offset + base + index) & kRingMask;
+                    inputRing_[position * 2] = captured[index * 2];
+                    inputRing_[position * 2 + 1] = captured[index * 2 + 1];
+                }
+            }
+            audio_recorder_push_dry(captured, (int)frames, 2, 0, rate);
+        }
+        if (room) inputWrite_.store(write + count, std::memory_order_release);
+        update_max(inputCallbackMaxUs_, now_us() - begin);
     }
     void onOutput(uint8_t *data,uint len,int bytes,int ch){
         uint64_t begin=now_us(); if(stopping_.load(std::memory_order_acquire)){std::memset(data,0,len);return;} int stride=bytes*ch;if(stride<=0)return;uint32_t count=(uint32_t)(len/(uint)stride);
@@ -338,7 +355,8 @@ private:
         if(!cfg) { USB_HOST_LOGE("USB input: no compatible PCM format requested=%d Hz/%d-bit", rate, inputBitDepth_); return; }
         if(!cfg)return;
         int bytes=cfg->bSubframeSize,ch=cfg->bChannelCount;
-        inputStream_=device_->start_streaming(si,*cfg,[this,bytes,ch](uint8_t*d,uint n){onInput(d,n,bytes,ch);},inputBurstPackets_);
+        int sampleRate = (int)cfg->tSampleRate;
+        inputStream_=device_->start_streaming(si,*cfg,[this,bytes,ch,sampleRate](uint8_t*d,uint n){onInput(d,n,bytes,ch,sampleRate);},inputBurstPackets_);
         inputSampleRate_=cfg->tSampleRate;inputBitResolution_=cfg->bBitResolution;inputChannels_=cfg->bChannelCount;
         USB_HOST_LOGI("USB input actual format=%u Hz/%u-bit/%u ch, subframe=%u B",inputSampleRate_,inputBitResolution_,inputChannels_,cfg->bSubframeSize);
     }

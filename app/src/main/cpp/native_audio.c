@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "convolution_reverb.h"
+#include "audio_recorder.h"
 #include "input_clock_correction.h"
 #include "parametric_eq.h"
 #include "harmonic_exciter.h"
@@ -152,15 +153,9 @@ typedef struct {
     int valid;
     uint8_t data[NET_COMPRESSED_STORED_PACKET_BYTES];
 } NetCompressedJitterSlot;
-#define RECORD_QUEUE_BLOCKS 32
 #define LOUDNESS_SUBBLOCKS 30
 #define LOUDNESS_GATE_BLOCKS 300
 #define LOUDNESS_LRA_BLOCKS 30
-typedef struct {
-    int frames;
-    int16_t dry[MAX_FRAMES * 2];
-    int16_t wet[MAX_FRAMES * 2];
-} RecordBlock;
 typedef struct {
     atomic_uint sequence;
     atomic_ullong frames, time_ns;
@@ -170,7 +165,7 @@ typedef struct {
     AAudioStream *input, *output;
     pthread_t thread;
     pthread_t net_rx_thread;
-    atomic_int running, recording, flags;
+    atomic_int running, flags;
     atomic_int net_rx_worker_running, net_rx_worker_started;
     _Atomic(float) levels[6];
     _Atomic(float) loudness_applied_gain;
@@ -193,7 +188,7 @@ typedef struct {
     atomic_int input_clock_enabled;
     atomic_llong input_clock_stats[9];
     float values[DSP_VALUE_COUNT];
-    pthread_mutex_t param_lock, file_lock, stream_lock;
+    pthread_mutex_t param_lock, stream_lock;
     ParametricEqBank *eq, *eq_pending, *eq_retired;
     HarmonicExciter exciter;
     ConvolutionReverb *reverb;
@@ -224,18 +219,6 @@ typedef struct {
     double loudness_tp_db;
     LoudnessPeakLookahead loudness_peak;
     int loudness_was_active;
-    FILE *dry_file, *wet_file;
-    uint32_t dry_bytes, wet_bytes;
-    pthread_t record_thread;
-    atomic_int record_worker_running, record_worker_started;
-    pthread_mutex_t record_cv_mutex;
-    pthread_cond_t record_cv;
-    RecordBlock *record_blocks;
-    atomic_uint record_write_block, record_read_block, record_drops, record_producers;
-    atomic_ullong record_written_frames;
-    /* A recording is one timeline. Route restarts may change g.rate, so keep
-       the format/timebase captured when the files were opened. */
-    int record_rate;
     atomic_ullong dsp_last_us, dsp_max_us;
     int net_sock, net_listen_sock, net_transport, net_codec, net_bitrate, net_port, net_packet_ms, net_pcm_packet_frames, net_aac_frames_per_packet, net_min_ms, net_max_ms;
     int net_opus_frame_size, net_opus_application, net_opus_frame_ms;
@@ -355,10 +338,7 @@ static Engine g = {
     .net_clock_correction_limit_ppm = ATOMIC_VAR_INIT(100),
     .net_max_hold_ms = 1000,
     .param_lock = PTHREAD_MUTEX_INITIALIZER,
-    .file_lock = PTHREAD_MUTEX_INITIALIZER,
     .stream_lock = PTHREAD_MUTEX_INITIALIZER,
-    .record_cv_mutex = PTHREAD_MUTEX_INITIALIZER,
-    .record_cv = PTHREAD_COND_INITIALIZER,
     .net_codec_lock = PTHREAD_MUTEX_INITIALIZER,
     .net_rx_lock = PTHREAD_MUTEX_INITIALIZER,
     .net_retransmit_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -562,6 +542,7 @@ static aaudio_data_callback_result_t input_data_callback(
     uint32_t frames = (uint32_t)num_frames;
     callback_clock_add(&g.input_callback_clock, frames);
     uint32_t channels = (uint32_t)g.in_channels;
+    audio_recorder_push_dry(source, num_frames, g.in_channels, g.pair, g.input_rate);
     uint32_t write = atomic_load_explicit(&g.input_write_frame, memory_order_relaxed);
     uint32_t read = atomic_load_explicit(&g.input_read_frame, memory_order_acquire);
     uint32_t queued = write - read;
@@ -1185,86 +1166,8 @@ static void limiter_process(float *l, float *r, const float *p) {
     g.look_pos = output_pos;
 }
 
-static void wav_header(FILE *f, uint32_t bytes, int rate) {
-    uint16_t one=1, channels=2, bits=16, align=4; uint32_t riff=36+bytes, byte_rate=rate*4, fmt=16;
-    fseek(f,0,SEEK_SET); fwrite("RIFF",1,4,f); fwrite(&riff,4,1,f); fwrite("WAVEfmt ",1,8,f); fwrite(&fmt,4,1,f);
-    fwrite(&one,2,1,f); fwrite(&channels,2,1,f); fwrite(&rate,4,1,f); fwrite(&byte_rate,4,1,f); fwrite(&align,2,1,f); fwrite(&bits,2,1,f); fwrite("data",1,4,f); fwrite(&bytes,4,1,f);
-}
-static void record_samples(const float *dry, const float *wet, int frames) {
-    if (!atomic_load_explicit(&g.recording, memory_order_relaxed) || !g.record_blocks || frames <= 0) return;
-    atomic_fetch_add_explicit(&g.record_producers, 1, memory_order_acquire);
-    if (!atomic_load_explicit(&g.recording, memory_order_relaxed) || !g.record_blocks) {
-        atomic_fetch_sub_explicit(&g.record_producers, 1, memory_order_release);
-        return;
-    }
-    if (frames > MAX_FRAMES) frames = MAX_FRAMES;
-    uint32_t write = atomic_load_explicit(&g.record_write_block, memory_order_relaxed);
-    uint32_t read = atomic_load_explicit(&g.record_read_block, memory_order_acquire);
-    if (write - read >= RECORD_QUEUE_BLOCKS) {
-        atomic_fetch_add_explicit(&g.record_drops, 1, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&g.record_producers, 1, memory_order_release);
-        return;
-    }
-    RecordBlock *block = &g.record_blocks[write % RECORD_QUEUE_BLOCKS];
-    block->frames = frames;
-    for (int i = 0; i < frames * 2; ++i) {
-        block->dry[i] = (int16_t)(clampf(dry[i], -1.f, 1.f) * 32767.f);
-        block->wet[i] = (int16_t)(clampf(wet[i], -1.f, 1.f) * 32767.f);
-    }
-    atomic_store_explicit(&g.record_write_block, write + 1, memory_order_release);
-    pthread_cond_signal(&g.record_cv);
-    atomic_fetch_sub_explicit(&g.record_producers, 1, memory_order_release);
-}
-
-static uint64_t now_ns(void);
-
-static void write_record_block(const RecordBlock *block) {
-    if (!block) return;
-    if (g.dry_file) { fwrite(block->dry, sizeof(int16_t), (size_t)block->frames * 2u, g.dry_file); g.dry_bytes += (uint32_t)block->frames * 4u; }
-    if (g.wet_file) { fwrite(block->wet, sizeof(int16_t), (size_t)block->frames * 2u, g.wet_file); g.wet_bytes += (uint32_t)block->frames * 4u; }
-    atomic_fetch_add_explicit(&g.record_written_frames, (unsigned int)block->frames, memory_order_relaxed);
-}
-
-static void *record_worker(void *unused) {
-    (void)unused;
-    for (;;) {
-        uint32_t read = atomic_load_explicit(&g.record_read_block, memory_order_relaxed);
-        uint32_t write = atomic_load_explicit(&g.record_write_block, memory_order_acquire);
-        if (read == write) {
-            if (!atomic_load_explicit(&g.record_worker_running, memory_order_acquire)) break;
-            pthread_mutex_lock(&g.record_cv_mutex);
-            if (atomic_load_explicit(&g.record_worker_running, memory_order_acquire) &&
-                atomic_load_explicit(&g.record_read_block, memory_order_relaxed) ==
-                atomic_load_explicit(&g.record_write_block, memory_order_acquire)) {
-                struct timespec deadline;
-                clock_gettime(CLOCK_REALTIME, &deadline);
-                deadline.tv_nsec += 2000000L;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_nsec -= 1000000000L; deadline.tv_sec++; }
-                pthread_cond_timedwait(&g.record_cv, &g.record_cv_mutex, &deadline);
-            }
-            pthread_mutex_unlock(&g.record_cv_mutex);
-            continue;
-        }
-        RecordBlock *block = &g.record_blocks[read % RECORD_QUEUE_BLOCKS];
-        write_record_block(block);
-        atomic_store_explicit(&g.record_read_block, read + 1, memory_order_release);
-    }
-    return NULL;
-}
-
 static void stop_recording_internal(void) {
-    atomic_store_explicit(&g.recording, 0, memory_order_release);
-    while (atomic_load_explicit(&g.record_producers, memory_order_acquire) != 0) usleep(100);
-    atomic_store_explicit(&g.record_worker_running, 0, memory_order_release);
-    pthread_cond_broadcast(&g.record_cv);
-    if (atomic_exchange(&g.record_worker_started, 0)) pthread_join(g.record_thread, NULL);
-    pthread_mutex_lock(&g.file_lock);
-    int rate = g.record_rate > 0 ? g.record_rate : (g.rate > 0 ? g.rate : 48000);
-    if (g.dry_file) { wav_header(g.dry_file, g.dry_bytes, rate); fclose(g.dry_file); g.dry_file = NULL; }
-    if (g.wet_file) { wav_header(g.wet_file, g.wet_bytes, rate); fclose(g.wet_file); g.wet_file = NULL; }
-    pthread_mutex_unlock(&g.file_lock);
-    free(g.record_blocks); g.record_blocks = NULL;
-    atomic_store(&g.record_written_frames, 0);
+    audio_recorder_stop();
 }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec*1000000000ull + (uint64_t)t.tv_nsec; }
 static void network_set_error(int code, int detail0, int detail1) {
@@ -2779,10 +2682,12 @@ static void *audio_thread(void *unused) {
             if(g.waveform_count<512)g.waveform_count++;
         }
         pthread_mutex_unlock(&g.waveform_lock);
+        if (using_network || using_tone)
+            audio_recorder_push_dry(dry, got, 2, 0, g.rate);
+        audio_recorder_push_wet(output, got, g.rate);
         if(g.net_role==1) network_send(output,got);
         if (g.usb_output_host && g.usb_audio) usb_host_audio_write(g.usb_audio, output, got);
         else if (g.output) output_ring_write(output, (uint32_t)got);
-        record_samples(dry,output,got);
         unsigned long long block_us = (unsigned long long)(now_ns() / 1000ull - block_begin_us);
         atomic_store_explicit(&g.dsp_last_us, block_us, memory_order_relaxed);
         unsigned long long old_max = atomic_load_explicit(&g.dsp_max_us, memory_order_relaxed);
@@ -3565,26 +3470,12 @@ JNIEXPORT jlongArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_outputInf
     jlongArray result=(*e)->NewLongArray(e,16);(*e)->SetLongArrayRegion(e,result,0,16,values);return result;
 }
 JNIEXPORT jlongArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_usbStats(JNIEnv*e,jobject o){(void)o;usb_host_audio_stats_t s={0};usb_host_audio_get_stats(g.usb_audio,&s);s.dsp_last_us=atomic_load(&g.dsp_last_us);s.dsp_max_us=atomic_load(&g.dsp_max_us);jlong values[18]={(jlong)s.input_packet_errors,(jlong)s.input_empty_packets,(jlong)s.input_transfer_errors,(jlong)s.input_ring_overruns,(jlong)s.output_transfer_errors,(jlong)s.output_low_water_events,(jlong)s.input_sample_rate,(jlong)s.input_bit_resolution,(jlong)s.input_channels,(jlong)s.output_sample_rate,(jlong)s.output_bit_resolution,(jlong)s.output_channels,(jlong)s.input_callback_max_us,(jlong)s.output_callback_max_us,(jlong)s.output_ring_overruns,(jlong)s.input_buffer_clears,(jlong)s.dsp_last_us,(jlong)s.dsp_max_us};jlongArray result=(*e)->NewLongArray(e,18);(*e)->SetLongArrayRegion(e,result,0,18,values);return result;}
-JNIEXPORT jboolean JNICALL Java_com_llawsxx_audioprocess_NativeAudio_startRecordingFd(JNIEnv*e,jobject o,jint dryFd,jint wetFd){
+JNIEXPORT jboolean JNICALL Java_com_llawsxx_audioprocess_NativeAudio_startRecordingFd(JNIEnv*e,jobject o,jint dryFd,jint wetFd,jint dryBits,jint wetBits){
     (void)e;(void)o;
-    stop_recording_internal();
-    g.record_rate = g.rate > 0 ? g.rate : 48000;
-    g.record_blocks = calloc(RECORD_QUEUE_BLOCKS, sizeof(*g.record_blocks));
-    if (!g.record_blocks) return JNI_FALSE;
-    pthread_mutex_lock(&g.file_lock);
-    g.dry_file=fdopen(dup(dryFd),"wb+"); g.wet_file=fdopen(dup(wetFd),"wb+"); g.dry_bytes=g.wet_bytes=0;
-    if(g.dry_file){uint8_t z[44]={0};fwrite(z,1,44,g.dry_file);} if(g.wet_file){uint8_t z[44]={0};fwrite(z,1,44,g.wet_file);}
-    int ok=g.dry_file&&g.wet_file;
-    if(!ok){if(g.dry_file){fclose(g.dry_file);g.dry_file=NULL;}if(g.wet_file){fclose(g.wet_file);g.wet_file=NULL;}}
-    pthread_mutex_unlock(&g.file_lock);
-    if (!ok) { free(g.record_blocks); g.record_blocks=NULL; return JNI_FALSE; }
-    atomic_store(&g.record_write_block,0); atomic_store(&g.record_read_block,0); atomic_store(&g.record_drops,0);
-    atomic_store(&g.record_written_frames, 0);
-    atomic_store(&g.recording,1);
-    atomic_store(&g.record_worker_running,1);
-    if (pthread_create(&g.record_thread,NULL,record_worker,NULL) != 0) {
-        atomic_store(&g.record_worker_running,0); stop_recording_internal(); return JNI_FALSE;
-    }
-    atomic_store(&g.record_worker_started,1); return JNI_TRUE;
+    return audio_recorder_start(dryFd, wetFd, g.rate > 0 ? g.rate : 48000, dryBits, wetBits) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_com_llawsxx_audioprocess_NativeAudio_recordingError(JNIEnv*e,jobject o){
+    (void)e;(void)o;
+    return audio_recorder_error();
 }
 JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_stopRecording(JNIEnv*e,jobject o){(void)e;(void)o;stop_recording_internal();}

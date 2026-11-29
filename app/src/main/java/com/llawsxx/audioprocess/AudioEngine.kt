@@ -160,6 +160,13 @@ class AudioEngine(private val context: Context) {
     @Volatile var lastError: String? = null; private set
     private data class RecordingTarget(val dryUri: android.net.Uri?, val wetUri: android.net.Uri?, val dryPfd: ParcelFileDescriptor, val wetPfd: ParcelFileDescriptor)
     private var recordingTarget: RecordingTarget? = null
+    private val recordingHealthMonitor = object : Runnable {
+        override fun run() {
+            if (!isRecording) return
+            if (NativeAudio.recordingError() != 0) setRecording(false)
+            else routeHandler.postDelayed(this, 250)
+        }
+    }
     private val usbConnections = UsbHostConnections<UsbDeviceConnection> { it.close() }
     private fun socketErrorText(error: Int): String = when (error) {
         13 -> "权限不足"
@@ -852,13 +859,22 @@ class AudioEngine(private val context: Context) {
         else if (outputSource == OutputSource.BLUETOOTH && actualOutput != bluetoothOutputId) warnings += "蓝牙输出未生效，正在自动重连"
         routeNotice = warnings.takeIf { it.isNotEmpty() }?.joinToString("；")
     }
-    fun setRecording(enabled: Boolean): Pair<File, File>? {
+    fun setRecording(enabled: Boolean, dryBits: Int = 16, wetBits: Int = 16): Pair<File, File>? {
         if (!enabled) {
+            routeHandler.removeCallbacks(recordingHealthMonitor)
             if (isRecording) NativeAudio.stopRecording()
             isRecording = false
             finishRecording()
+            when (NativeAudio.recordingError()) {
+                1 -> lastError = "录音队列已满，录音已停止；已保存的数据不会被清空，请检查存储写入速度"
+                2 -> lastError = "录音文件写入失败，录音已停止，请检查存储空间"
+                3 -> lastError = "录音已达到 WAV 文件大小上限，录音已停止"
+            }
             return null
         }
+        if (isRecording || !isRunning) return null
+        val dryBitDepth = dryBits.takeIf { it == 16 || it == 24 || it == 32 } ?: 16
+        val wetBitDepth = wetBits.takeIf { it == 16 || it == 24 || it == 32 } ?: 16
         val stamp = System.currentTimeMillis()
         if (Build.VERSION.SDK_INT >= 29) {
             val resolver = context.contentResolver
@@ -869,7 +885,7 @@ class AudioEngine(private val context: Context) {
                 val wetPfd = resolver.openFileDescriptor(wetUri, "w") ?: error("MediaStore open failed")
                 val target = RecordingTarget(dryUri, wetUri, dryPfd, wetPfd)
                 recordingTarget = target
-                isRecording = NativeAudio.startRecordingFd(dryPfd.fd, wetPfd.fd)
+                isRecording = NativeAudio.startRecordingFd(dryPfd.fd, wetPfd.fd, dryBitDepth, wetBitDepth)
                 if (!isRecording) finishRecording(deletePending = true)
             } catch (_: Throwable) {
                 recordingTarget?.let { resolver.delete(it.dryUri ?: return@let, null, null); resolver.delete(it.wetUri ?: return@let, null, null); it.dryPfd.close(); it.wetPfd.close() }
@@ -883,9 +899,15 @@ class AudioEngine(private val context: Context) {
                 val dryPfd = ParcelFileDescriptor.open(dry, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY)
                 val wetPfd = ParcelFileDescriptor.open(wet, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY)
                 recordingTarget = RecordingTarget(null, null, dryPfd, wetPfd)
-                isRecording = NativeAudio.startRecordingFd(dryPfd.fd, wetPfd.fd)
+                isRecording = NativeAudio.startRecordingFd(dryPfd.fd, wetPfd.fd, dryBitDepth, wetBitDepth)
                 if (!isRecording) finishRecording()
             }.onFailure { lastError = "录音无法保存到系统录音目录" }
+        }
+        if (isRecording) {
+            routeHandler.removeCallbacks(recordingHealthMonitor)
+            routeHandler.postDelayed(recordingHealthMonitor, 250)
+        } else {
+            lastError = "无法启动录音，请检查存储空间和文件访问权限"
         }
         return null
     }
