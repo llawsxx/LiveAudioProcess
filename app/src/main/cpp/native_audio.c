@@ -29,6 +29,7 @@
 #include "input_clock_correction.h"
 #include "parametric_eq.h"
 #include "harmonic_exciter.h"
+#include "dynamics_processor.h"
 #include "loudness_peak.h"
 #include "test_music.h"
 #include "usb_host_bridge.h"
@@ -190,6 +191,7 @@ typedef struct {
     float values[DSP_VALUE_COUNT];
     pthread_mutex_t param_lock, stream_lock;
     ParametricEqBank *eq, *eq_pending, *eq_retired;
+    DynamicsBank *dynamics, *dynamics_pending, *dynamics_retired;
     HarmonicExciter exciter;
     ConvolutionReverb *reverb;
     pthread_mutex_t reverb_lock;
@@ -2563,6 +2565,13 @@ static void *audio_thread(void *unused) {
             g.eq_pending = NULL;
         }
         ParametricEqBank *eq = g.eq;
+        if (g.dynamics_pending) {
+            dynamics_bank_inherit(g.dynamics_pending, g.dynamics);
+            g.dynamics_retired = g.dynamics;
+            g.dynamics = g.dynamics_pending;
+            g.dynamics_pending = NULL;
+        }
+        DynamicsBank *dynamics = g.dynamics;
         int flags = atomic_load(&g.flags);
         tone_waveform=g.tone_waveform;
         tone_music=g.tone_music;
@@ -2575,6 +2584,7 @@ static void *audio_thread(void *unused) {
         pthread_mutex_unlock(&g.param_lock);
         float peaks[4]={0.f,0.f,0.f,0.f};
         parametric_eq_bank_prepare(eq, g.rate, (flags & DSP_ON) && (flags & EQ_ON));
+        dynamics_bank_prepare(dynamics, g.rate, flags & DSP_ON);
         harmonic_exciter_prepare(&g.exciter, g.rate, (flags & DSP_ON) && (flags & EXCITER_ON),
                 &p[P_EXCITER_FREQUENCY]);
         if (!(flags&DSP_ON) || !(flags&LIMITER_ON)) {
@@ -2657,6 +2667,7 @@ static void *audio_thread(void *unused) {
             harmonic_exciter_process(&g.exciter, &l, &r);
             if(flags&DSP_ON) {
                 if((flags&REVERB_ON) && reverb){float wet_l=0.f,wet_r=0.f,mix=clampf(p[P_MIX]/100.f,0.f,1.f);convolution_reverb_process(reverb,l,r,&wet_l,&wet_r);l=l*(1.f-mix)+wet_l*mix;r=r*(1.f-mix)+wet_r*mix;}
+                dynamics_bank_process(dynamics, &l, &r);
                 if(flags&LOUDNESS_ON) loudness_process(&l,&r,p);
                 if(flags&LIMITER_ON)limiter_process(&l,&r,p);
             }
@@ -2814,6 +2825,8 @@ JNIEXPORT jboolean JNICALL Java_com_llawsxx_audioprocess_NativeAudio_start(JNIEn
     pthread_mutex_unlock(&g.waveform_lock);
     pthread_mutex_lock(&g.param_lock);
     parametric_eq_bank_prepare(g.eq, rate, 0);
+    dynamics_bank_reset(g.dynamics);
+    dynamics_bank_reset(g.dynamics_pending);
     pthread_mutex_unlock(&g.param_lock);
     harmonic_exciter_init(&g.exciter, rate);
     g.rate=rate;g.output_rate=outputRate>0?outputRate:rate;g.output_resample_phase=0.0;g.frames=frames;g.in_channels=channels;g.pair=pair;g.limiter_gain=1.0;g.limiter_delta=0.0;g.limiter_delay_frames=0;g.limiter_next_iter=g.limiter_next_len=0;loudness_init(rate);g.usb_audio=NULL;g.usb_input_host=usbInputHost&&usbInputFd>=0?1:0;g.usb_output_host=usbOutputHost&&usbOutputFd>=0?1:0;atomic_store(&g.use_network_input,useNetworkInput?1:0);if(useNetworkInput)atomic_store(&g.net_last_packet_ns,now_ns());
@@ -2987,6 +3000,46 @@ JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_update(
     free(pending);
     free(retired);
     if (reverb_changed) atomic_fetch_add(&g.reverb_generation, 1);
+}
+JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_configureDynamics(
+        JNIEnv *env, jobject instance, jboolean enabled, jfloatArray values) {
+    (void)instance;
+    jsize count = (*env)->GetArrayLength(env, values);
+    if (count < DYNAMICS_PARAMETER_VALUES + 2 * DYNAMICS_POINT_VALUES ||
+            (count - DYNAMICS_PARAMETER_VALUES) % DYNAMICS_POINT_VALUES != 0) {
+        jclass exception = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (exception) (*env)->ThrowNew(env, exception, "Unexpected dynamics parameter count");
+        return;
+    }
+    DynamicsBank *incoming = dynamics_bank_create((size_t)(count - DYNAMICS_PARAMETER_VALUES) / DYNAMICS_POINT_VALUES, enabled);
+    if (!incoming) {
+        jclass exception = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+        if (exception) (*env)->ThrowNew(env, exception, "Unable to allocate dynamics curve");
+        return;
+    }
+    jfloat *parameters = (*env)->GetFloatArrayElements(env, values, NULL);
+    if (!parameters) { free(incoming); return; }
+    incoming->smooth = parameters[0] >= .5f;
+    incoming->attack_ms = parameters[1];
+    incoming->release_ms = parameters[2];
+    for (size_t index = 0; index < incoming->count; index++) {
+        incoming->points[index].input = parameters[DYNAMICS_PARAMETER_VALUES + index * DYNAMICS_POINT_VALUES];
+        incoming->points[index].output = parameters[DYNAMICS_PARAMETER_VALUES + index * DYNAMICS_POINT_VALUES + 1];
+    }
+    (*env)->ReleaseFloatArrayElements(env, values, parameters, JNI_ABORT);
+    if (!dynamics_bank_design(incoming)) {
+        free(incoming);
+        jclass exception = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (exception) (*env)->ThrowNew(env, exception, "Invalid dynamics curve nodes");
+        return;
+    }
+    pthread_mutex_lock(&g.param_lock);
+    DynamicsBank *pending = g.dynamics_pending, *retired = g.dynamics_retired;
+    g.dynamics_pending = incoming;
+    g.dynamics_retired = NULL;
+    pthread_mutex_unlock(&g.param_lock);
+    free(pending);
+    free(retired);
 }
 JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_configureTone(JNIEnv*e,jobject o,jboolean enabled,jint waveform,jint music,jint channels,jfloat frequency,jfloat frequency2,jfloat durationSeconds,jfloat clickIntervalMs,jfloat level){
     (void)e;(void)o;

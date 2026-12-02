@@ -26,6 +26,7 @@ fun ProcessingControlPanel(settings: EffectSettings, onChange: (EffectSettings) 
             ToggleRow("图形参数均衡 EQ", "${settings.eqBands.size} 段 · 自由添加 / 删除节点", settings.eqEnabled) { onChange(settings.copy(eqEnabled = it)) }
             ToggleRow("谐波激励器", "4× 过采样 · 高频谐波 / 奇偶混合", settings.exciterEnabled) { onChange(settings.copy(exciterEnabled = it)) }
             ToggleRow("卷积混响", "Partitioned convolution", settings.reverbEnabled) { onChange(settings.copy(reverbEnabled = it)) }
+            ToggleRow("图形动态处理", "${settings.dynamics.points.size} 个映射节点 · 自动计算压缩 / 扩展区间", settings.dynamicsEnabled) { onChange(settings.copy(dynamicsEnabled = it)) }
             ToggleRow("响度标准化 Loudness", "低延迟 · 目标响度 / 真峰值", settings.loudnessEnabled) { onChange(settings.copy(loudnessEnabled = it)) }
             ToggleRow("限制器 Limiter", "Input Gain / Threshold / Release", settings.limiterEnabled) { onChange(settings.copy(limiterEnabled = it)) }
         }

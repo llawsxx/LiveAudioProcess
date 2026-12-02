@@ -150,6 +150,9 @@ class AudioEngine(private val context: Context) {
     @Volatile var eqBands = defaultEqBands()
     @Volatile var exciterEnabled = false
     @Volatile var exciterSettings = HarmonicExciterSettings()
+    @Volatile var dynamicsEnabled = false
+    @Volatile var dynamicsSettings = DynamicsSettings()
+    private var configuredDynamics: Pair<Boolean, DynamicsSettings>? = null
     @Volatile var reverbRoom = 42f; @Volatile var reverbDecay = 1.8f; @Volatile var reverbDamping = 35f; @Volatile var reverbMix = .18f
     @Volatile var limiterInputGain = 0f; @Volatile var limiterThreshold = -.5f; @Volatile var limiterRelease = 80f; @Volatile var limiterCeiling = -.5f; @Volatile var limiterLookAhead = 1f; @Volatile var limiterAdaptiveRelease = false
     @Volatile var loudnessTarget = -16f; @Volatile var loudnessLra = 7f; @Volatile var loudnessTruePeak = -1f; @Volatile var loudnessBoostOnly = false; @Volatile var loudnessLookAhead = 5f; @Volatile var loudnessUpdateIntervalMs = 1000f
@@ -939,6 +942,8 @@ class AudioEngine(private val context: Context) {
         eqBands = settings.eqBands
         exciterEnabled = settings.exciterEnabled
         exciterSettings = settings.exciter.normalized()
+        dynamicsEnabled = settings.dynamicsEnabled
+        dynamicsSettings = settings.dynamics.normalized()
         reverbRoom = settings.reverbRoom
         reverbDecay = settings.reverbDecay
         reverbDamping = settings.reverbDamping
@@ -969,6 +974,11 @@ class AudioEngine(private val context: Context) {
             (if (loudnessEnabled) 16 else 0) or
             (if (exciterEnabled) 32 else 0)
         val bands = eqBands
+        val dynamics = dynamicsEnabled to dynamicsSettings
+        if (configuredDynamics != dynamics) {
+            NativeAudio.configureDynamics(dynamics.first, dynamics.second.nativeValues())
+            configuredDynamics = dynamics
+        }
         NativeAudio.update(flags, floatArrayOf(
             reverbRoom, reverbDecay, reverbDamping, reverbMix * 100f,
             limiterInputGain, limiterThreshold, limiterRelease, limiterCeiling,

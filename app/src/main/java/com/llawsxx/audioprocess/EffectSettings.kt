@@ -11,7 +11,9 @@ data class EffectSettings(
     val limiterInputGain: Float = 0f, val limiterThreshold: Float = -.5f, val limiterRelease: Float = 80f, val limiterCeiling: Float = -.5f, val limiterLookAhead: Float = 1f, val limiterAdaptiveRelease: Boolean = false,
     val loudnessTarget: Float = -16f, val loudnessLra: Float = 7f, val loudnessTruePeak: Float = -1f,
     val loudnessBoostOnly: Boolean = false, val loudnessLookAhead: Float = 5f,
-    val loudnessUpdateIntervalMs: Float = 1000f
+    val loudnessUpdateIntervalMs: Float = 1000f,
+    val dynamicsEnabled: Boolean = false,
+    val dynamics: DynamicsSettings = DynamicsSettings()
 ) {
     fun withEqBand(index: Int, band: EqBandSettings): EffectSettings {
         require(index in eqBands.indices)
@@ -52,12 +54,15 @@ data class EffectSettings(
                 .putInt(prefix + "type", band.type.id)
                 .putBoolean(prefix + "enabled", band.enabled)
         }
+        saveDynamics(this, p, editor)
         editor.apply()
     }
 
     companion object {
         fun load(p: SharedPreferences) = EffectSettings(
             dspEnabled = p.getBoolean("dspEnabled", false),
+            dynamicsEnabled = p.getBoolean("dynamicsEnabled", false),
+            dynamics = loadDynamics(p),
             eqEnabled = p.getBoolean("eqEnabled", true),
             reverbEnabled = p.getBoolean("reverbEnabled", true),
             limiterEnabled = p.getBoolean("limiterEnabled", true),

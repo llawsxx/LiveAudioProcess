@@ -11,6 +11,7 @@ object NativeAudio {
     external fun stop()
     external fun stopForRouteChange()
     external fun update(flags: Int, values: FloatArray)
+    external fun configureDynamics(enabled: Boolean, curve: FloatArray)
     external fun configureTone(enabled: Boolean, waveform: Int, music: Int, channels: Int, frequency: Float, frequency2: Float, durationSeconds: Float, clickIntervalMs: Float, level: Float)
     external fun levels(): FloatArray
     external fun waveform(): FloatArray

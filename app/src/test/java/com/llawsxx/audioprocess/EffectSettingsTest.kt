@@ -99,6 +99,42 @@ class EffectSettingsTest {
         assertEquals(HarmonicExciterSettings(amount = 0f, even = 100f), settings.exciter)
     }
 
+    @Test
+    fun dynamicsCurveSettingsRoundTripAndRemoveStaleNodes() {
+        val values = mutableMapOf<String, Any>()
+        val preferences = memoryPreferences(values)
+        val settings = EffectSettings(dynamicsEnabled = true, dynamics = DynamicsSettings(points = List(257) { index ->
+            val input = -95f + index * .36f
+            DynamicsPointSettings(index + 1, input, input)
+        }, smooth = true, attack = 5f, release = 250f, lowOutput = -95f, highOutput = -1f), loudnessTarget = -20f)
+        settings.save(preferences)
+        assertEquals(settings, EffectSettings.load(preferences))
+        val reduced = settings.copy(dynamics = settings.dynamics.copy(points = settings.dynamics.points.take(2)))
+        reduced.save(preferences)
+        assertEquals(reduced, EffectSettings.load(preferences))
+        assertFalse(values.containsKey("dynamics.curve.2.input"))
+        assertFalse(values.containsKey("dynamics.curve.256.id"))
+        reduced.copy(dynamics = reduced.dynamics.copy(points = emptyList())).save(preferences)
+        assertTrue(EffectSettings.load(preferences).dynamics.points.isEmpty())
+        assertFalse(values.containsKey("dynamics.curve.0.id"))
+    }
+
+    @Test
+    fun missingDynamicsSettingsAreBypassedAndCorruptIdsAreRepaired() {
+        val initial = EffectSettings.load(memoryPreferences())
+        assertFalse(initial.dynamicsEnabled)
+        assertTrue(initial.dynamics.points.isEmpty())
+        val restored = EffectSettings.load(memoryPreferences(mutableMapOf(
+            "dynamics.curve.count" to 3, "dynamics.curve.0.id" to 7, "dynamics.curve.1.id" to 7, "dynamics.curve.2.id" to -1,
+            "dynamics.curve.0.input" to -60f, "dynamics.curve.1.input" to -40f, "dynamics.curve.2.input" to -20f,
+            "dynamics.curve.attack" to Float.NaN, "dynamics.curve.release" to 9999f
+        )))
+        assertEquals(3, restored.dynamics.points.map { it.id }.toSet().size)
+        assertTrue(restored.dynamics.points.all { it.id > 0 })
+        assertEquals(10f, restored.dynamics.attack)
+        assertEquals(2000f, restored.dynamics.release)
+    }
+
     private fun memoryPreferences(values: MutableMap<String, Any> = mutableMapOf()): SharedPreferences {
         val editor = Proxy.newProxyInstance(
             SharedPreferences.Editor::class.java.classLoader, arrayOf(SharedPreferences.Editor::class.java)
