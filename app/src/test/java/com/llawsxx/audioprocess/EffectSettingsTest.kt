@@ -135,6 +135,65 @@ class EffectSettingsTest {
         assertEquals(2000f, restored.dynamics.release)
     }
 
+    @Test
+    fun peakNormalizationRoundTripsIndependentlyOfLoudness() {
+        val preferences = memoryPreferences()
+        val settings = EffectSettings(
+            loudnessEnabled = true, loudnessTarget = -21f, loudnessLra = 12f,
+            loudnessTruePeak = -3f, loudnessBoostOnly = true, loudnessLookAhead = 15f,
+            loudnessUpdateIntervalMs = 2300f, peakNormalizationEnabled = true,
+            peakNormalization = PeakNormalizationSettings(-2.5f, -2f, false, 25f, 300f, 36f)
+        )
+        settings.save(preferences)
+        assertEquals(settings, EffectSettings.load(preferences))
+        val peakOnly = settings.copy(loudnessEnabled = false)
+        peakOnly.save(preferences)
+        assertEquals(peakOnly, EffectSettings.load(preferences))
+        val loudnessOnly = settings.copy(peakNormalizationEnabled = false)
+        loudnessOnly.save(preferences)
+        assertEquals(loudnessOnly, EffectSettings.load(preferences))
+    }
+
+    @Test
+    fun missingPeakNormalizationSettingsPreserveExistingLoudnessPreferences() {
+        val restored = EffectSettings.load(memoryPreferences(mutableMapOf(
+            "loudnessEnabled" to true, "loudnessTarget" to -22f, "loudnessLra" to 9f,
+            "loudnessTruePeak" to -2f
+        )))
+        assertFalse(restored.peakNormalizationEnabled)
+        assertEquals(PeakNormalizationSettings(), restored.peakNormalization)
+        assertTrue(restored.loudnessEnabled)
+        assertEquals(-22f, restored.loudnessTarget)
+        assertEquals(9f, restored.loudnessLra)
+        assertEquals(-2f, restored.loudnessTruePeak)
+    }
+
+    @Test
+    fun malformedPeakPreferencesAreNormalizedWithoutChangingLoudness() {
+        val preferences = memoryPreferences(mutableMapOf(
+            "peakNormalization.target" to Float.NaN, "peakNormalization.ceiling" to Float.POSITIVE_INFINITY,
+            "peakNormalization.lookAhead" to -1f, "peakNormalization.updateIntervalMs" to 9999f,
+            "peakNormalization.maxBoost" to Float.NaN
+        ))
+        val restored = EffectSettings.load(preferences)
+        assertEquals(PeakNormalizationSettings(updateIntervalMs = 3000f), restored.peakNormalization)
+        assertEquals(EffectSettings().loudnessTarget, restored.loudnessTarget)
+        restored.copy(peakNormalization = PeakNormalizationSettings(-99f, 4f, true, 100f, Float.NaN)).save(preferences)
+        assertEquals(PeakNormalizationSettings(-30f, 0f, true, 50f, 1000f), EffectSettings.load(preferences).peakNormalization)
+        restored.copy(peakNormalization = PeakNormalizationSettings(maxBoost = 100f)).save(preferences)
+        assertEquals(60f, EffectSettings.load(preferences).peakNormalization.maxBoost)
+    }
+
+    @Test
+    fun oldPeakPreferencesDefaultToTwentyFourDecibelsMaximumBoost() {
+        val restored = EffectSettings.load(memoryPreferences(mutableMapOf(
+            "peakNormalization.enabled" to true, "peakNormalization.target" to -2f,
+            "peakNormalization.updateIntervalMs" to 300f
+        )))
+        assertTrue(restored.peakNormalizationEnabled)
+        assertEquals(PeakNormalizationSettings(target = -2f, updateIntervalMs = 300f, maxBoost = 24f), restored.peakNormalization)
+    }
+
     private fun memoryPreferences(values: MutableMap<String, Any> = mutableMapOf()): SharedPreferences {
         val editor = Proxy.newProxyInstance(
             SharedPreferences.Editor::class.java.classLoader, arrayOf(SharedPreferences.Editor::class.java)

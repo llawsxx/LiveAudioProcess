@@ -327,6 +327,8 @@ private fun LiveAudioProcessApp() {
     var limiterReleaseMs by remember { mutableFloatStateOf(effects.limiterRelease) }
     var loudnessBaseGain by remember { mutableFloatStateOf(1f) }
     var loudnessPeakGain by remember { mutableFloatStateOf(1f) }
+    var peakNormalizationBaseGain by remember { mutableFloatStateOf(1f) }
+    var peakNormalizationProtectionGain by remember { mutableFloatStateOf(1f) }
     val legacyWifiHost = prefs.getString("wifiHost", "192.168.1.2") ?: "192.168.1.2"
     val legacyWifiPort = prefs.getString("wifiPort", "40100") ?: "40100"
     var wifiSendHost by remember { mutableStateOf(prefs.getString("wifiSendHost", legacyWifiHost) ?: legacyWifiHost) }
@@ -517,6 +519,10 @@ private fun LiveAudioProcessApp() {
             if (levels.size >= 13) {
                 loudnessBaseGain = levels[11]
                 loudnessPeakGain = levels[12]
+            }
+            if (levels.size >= 15) {
+                peakNormalizationBaseGain = levels[13]
+                peakNormalizationProtectionGain = levels[14]
             }
             if (latestWaveform != null) waveformData = latestWaveform
             delay(100)
@@ -869,7 +875,7 @@ private fun LiveAudioProcessApp() {
                         engine.outputVolumePercent = actualSystemVolumePercent
                 }
             }
-            LevelPanel(inputLevelL, inputLevelR, outputLevelL, outputLevelR, inputPeakL, inputPeakR, outputPeakL, outputPeakR, limiterGain, limiterReleaseMs, loudnessBaseGain, loudnessPeakGain, running, running && effects.dspEnabled && effects.limiterEnabled, running && effects.dspEnabled && effects.loudnessEnabled, running && input == InputSource.WIFI && wifiActive, wifiReceiveStats, running && input != InputSource.WIFI && wifiOutputEnabled && wifiActive, wifiTransmitStats, waveformData, showWaveforms, showLevelMeters, { showWaveforms = it; prefs.edit().putBoolean("showWaveforms", it).apply() }, { showLevelMeters = it; prefs.edit().putBoolean("showLevelMeters", it).apply() }, { NativeAudio.clearNetworkReceiveStats(); wifiReceiveStats = NativeAudio.networkReceiveStats() })
+            LevelPanel(inputLevelL, inputLevelR, outputLevelL, outputLevelR, inputPeakL, inputPeakR, outputPeakL, outputPeakR, limiterGain, limiterReleaseMs, loudnessBaseGain, loudnessPeakGain, peakNormalizationBaseGain, peakNormalizationProtectionGain, running, running && effects.dspEnabled && effects.limiterEnabled, running && effects.dspEnabled && effects.loudnessEnabled, running && effects.dspEnabled && effects.peakNormalizationEnabled, running && input == InputSource.WIFI && wifiActive, wifiReceiveStats, running && input != InputSource.WIFI && wifiOutputEnabled && wifiActive, wifiTransmitStats, waveformData, showWaveforms, showLevelMeters, { showWaveforms = it; prefs.edit().putBoolean("showWaveforms", it).apply() }, { showLevelMeters = it; prefs.edit().putBoolean("showLevelMeters", it).apply() }, { NativeAudio.clearNetworkReceiveStats(); wifiReceiveStats = NativeAudio.networkReceiveStats() })
             RoutingPanel2(
                 input, { selectInput(it) }, output, { selectOutput(it) },
                 systemInputDevices, systemInputDeviceKey, { systemInputDeviceKey = it; syncEngine() },
@@ -921,7 +927,7 @@ private fun LiveAudioProcessApp() {
             Spacer(Modifier.height(12.dp))
             } else if (currentPage == 1) {
                 SectionTitle("处理链", "DSP CHAIN")
-                Text("在此页面启用或调整 EQ、谐波激励、混响、动态处理、响度与限制器。修改会实时同步到音频引擎。", color = Muted, fontSize = 12.sp)
+                Text("在此页面启用或调整 EQ、谐波激励、混响、动态处理、响度标准化、峰值标准化与限制器。修改会实时同步到音频引擎。", color = Muted, fontSize = 12.sp)
                 ProcessingControlPanel(effects) { effects = it }
                 EqBandsPanel(effects, rate) { effects = it }
                 HarmonicExciterPanel(effects, rate) { effects = it }
@@ -1109,7 +1115,8 @@ private fun LogPanel(lines: List<String>, onClear: () -> Unit) {
     inputL: Float, inputR: Float, outputL: Float, outputR: Float,
     inputPeakL: Float, inputPeakR: Float, outputPeakL: Float, outputPeakR: Float,
     limiterGain: Float, limiterReleaseMs: Float, loudnessBaseGain: Float, loudnessPeakGain: Float,
-    active: Boolean, limiterActive: Boolean, loudnessActive: Boolean,
+    peakNormalizationBaseGain: Float, peakNormalizationProtectionGain: Float,
+    active: Boolean, limiterActive: Boolean, loudnessActive: Boolean, peakNormalizationActive: Boolean,
     wifiReceiveActive: Boolean, wifiStats: LongArray,
     wifiTransmitActive: Boolean, wifiTransmitStats: LongArray,
     waveformData: FloatArray, showWaveforms: Boolean, showLevelMeters: Boolean,
@@ -1171,6 +1178,21 @@ private fun LogPanel(lines: List<String>, onClear: () -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("峰值保护增益", color = Muted, fontSize = 10.sp)
                 Text("%.6f ×".format(loudnessPeakGain), color = Color.White, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(10.dp)); HorizontalDivider(color = Color(0xFF344248)); Spacer(Modifier.height(9.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("PEAKNORM", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(if (peakNormalizationActive) "ACTIVE" else "BYPASS", color = if (peakNormalizationActive) Teal else Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(5.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("标准化增益", color = Muted, fontSize = 10.sp)
+                Text("%.6f ×".format(if (peakNormalizationActive) peakNormalizationBaseGain else 1f), color = Color.White, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("峰值保护增益", color = Muted, fontSize = 10.sp)
+                Text("%.6f ×".format(if (peakNormalizationActive) peakNormalizationProtectionGain else 1f), color = Color.White, fontSize = 11.sp)
             }
             if (wifiReceiveActive) {
                 Spacer(Modifier.height(10.dp)); HorizontalDivider(color = Color(0xFF344248)); Spacer(Modifier.height(9.dp))

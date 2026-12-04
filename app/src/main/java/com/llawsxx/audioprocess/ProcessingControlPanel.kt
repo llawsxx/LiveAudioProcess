@@ -28,6 +28,7 @@ fun ProcessingControlPanel(settings: EffectSettings, onChange: (EffectSettings) 
             ToggleRow("卷积混响", "Partitioned convolution", settings.reverbEnabled) { onChange(settings.copy(reverbEnabled = it)) }
             ToggleRow("图形动态处理", "${settings.dynamics.points.size} 个映射节点 · 自动计算压缩 / 扩展区间", settings.dynamicsEnabled) { onChange(settings.copy(dynamicsEnabled = it)) }
             ToggleRow("响度标准化 Loudness", "低延迟 · 目标响度 / 真峰值", settings.loudnessEnabled) { onChange(settings.copy(loudnessEnabled = it)) }
+            ToggleRow("峰值标准化 Peak Normalize", "独立峰值跟随 · 前视保护", settings.peakNormalizationEnabled) { onChange(settings.copy(peakNormalizationEnabled = it)) }
             ToggleRow("限制器 Limiter", "Input Gain / Threshold / Release", settings.limiterEnabled) { onChange(settings.copy(limiterEnabled = it)) }
         }
     }

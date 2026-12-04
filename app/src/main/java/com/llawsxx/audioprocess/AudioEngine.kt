@@ -156,6 +156,8 @@ class AudioEngine(private val context: Context) {
     @Volatile var reverbRoom = 42f; @Volatile var reverbDecay = 1.8f; @Volatile var reverbDamping = 35f; @Volatile var reverbMix = .18f
     @Volatile var limiterInputGain = 0f; @Volatile var limiterThreshold = -.5f; @Volatile var limiterRelease = 80f; @Volatile var limiterCeiling = -.5f; @Volatile var limiterLookAhead = 1f; @Volatile var limiterAdaptiveRelease = false
     @Volatile var loudnessTarget = -16f; @Volatile var loudnessLra = 7f; @Volatile var loudnessTruePeak = -1f; @Volatile var loudnessBoostOnly = false; @Volatile var loudnessLookAhead = 5f; @Volatile var loudnessUpdateIntervalMs = 1000f
+    @Volatile var peakNormalizationEnabled = false
+    @Volatile var peakNormalizationSettings = PeakNormalizationSettings()
     @Volatile var dspEnabled = false; @Volatile var eqEnabled = true; @Volatile var reverbEnabled = true; @Volatile var limiterEnabled = true; @Volatile var loudnessEnabled = true
     private var wifiLowLatencyLock: WifiManager.WifiLock? = null
     @Volatile var isRunning = false; private set
@@ -960,6 +962,8 @@ class AudioEngine(private val context: Context) {
         loudnessBoostOnly = settings.loudnessBoostOnly
         loudnessLookAhead = settings.loudnessLookAhead
         loudnessUpdateIntervalMs = settings.loudnessUpdateIntervalMs
+        peakNormalizationEnabled = settings.peakNormalizationEnabled
+        peakNormalizationSettings = settings.peakNormalization.normalized()
     }
     fun refreshNativeParameters() { pushNativeParameters() }
     fun configureTone(enabled: Boolean) {
@@ -972,7 +976,8 @@ class AudioEngine(private val context: Context) {
             (if (reverbEnabled) 4 else 0) or
             (if (limiterEnabled) 8 else 0) or
             (if (loudnessEnabled) 16 else 0) or
-            (if (exciterEnabled) 32 else 0)
+            (if (exciterEnabled) 32 else 0) or
+            (if (peakNormalizationEnabled) 64 else 0)
         val bands = eqBands
         val dynamics = dynamicsEnabled to dynamicsSettings
         if (configuredDynamics != dynamics) {
@@ -986,7 +991,7 @@ class AudioEngine(private val context: Context) {
             loudnessTarget, loudnessLra, loudnessTruePeak,
             if (loudnessBoostOnly) 1f else 0f, loudnessLookAhead,
             loudnessUpdateIntervalMs
-        ) + exciterSettings.nativeValues() + eqNativeValues(bands))
+        ) + exciterSettings.nativeValues() + peakNormalizationSettings.nativeValues() + eqNativeValues(bands))
         NativeAudio.configureTone(inputSource == InputSource.TEST_TONE, toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevel)
     }
 

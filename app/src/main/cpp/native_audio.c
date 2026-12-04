@@ -31,6 +31,7 @@
 #include "harmonic_exciter.h"
 #include "dynamics_processor.h"
 #include "loudness_peak.h"
+#include "peak_normalizer.h"
 #include "test_music.h"
 #include "usb_host_bridge.h"
 #include "wifi_aac_bridge.h"
@@ -97,7 +98,7 @@ static void app_log_print(android_LogPriority priority, const char *fmt, ...) {
 #define NET_RETRANSMIT_CACHE_SLOTS 32
 #define NET_RETRANSMIT_MAX_REQUESTS 3
 #define NET_RETRANSMIT_WAIT_NS 30000000ull
-#define DSP_VALUE_COUNT (16 + EXCITER_PARAMETER_COUNT)
+#define DSP_VALUE_COUNT (16 + EXCITER_PARAMETER_COUNT + PEAK_NORMALIZATION_PARAMETER_COUNT)
 #define MAX_INPUT_CHANNELS 8
 
 typedef struct __attribute__((packed)) { uint32_t magic; uint16_t version; uint8_t codec; uint8_t channels; uint32_t rate; uint32_t frames; uint64_t timestamp_ns; uint32_t sequence; } NetHeader;
@@ -172,6 +173,8 @@ typedef struct {
     _Atomic(float) loudness_applied_gain;
     _Atomic(float) loudness_base_gain;
     _Atomic(float) loudness_peak_gain;
+    _Atomic(float) peak_normalization_base_gain;
+    _Atomic(float) peak_normalization_protection_gain;
     _Atomic(float) peak_levels[4];
     uint64_t peak_hold_until_ns[4];
     float waveform_dry[512], waveform_wet[512];
@@ -220,6 +223,7 @@ typedef struct {
     double loudness_tp_limit;
     double loudness_tp_db;
     LoudnessPeakLookahead loudness_peak;
+    PeakNormalization peak_normalization;
     int loudness_was_active;
     atomic_ullong dsp_last_us, dsp_max_us;
     int net_sock, net_listen_sock, net_transport, net_codec, net_bitrate, net_port, net_packet_ms, net_pcm_packet_frames, net_aac_frames_per_packet, net_min_ms, net_max_ms;
@@ -323,6 +327,8 @@ typedef struct {
 } Engine;
 
 static Engine g = {
+    .peak_normalization_base_gain = ATOMIC_VAR_INIT(1.f),
+    .peak_normalization_protection_gain = ATOMIC_VAR_INIT(1.f),
     .net_sock = -1,
     .net_listen_sock = -1,
     .usb_buffer_max_ms = 50,
@@ -386,12 +392,13 @@ static void ring_wake_all(void) {
 
 #define NET_MAGIC 0x50464C58u
 
-enum { DSP_ON=1, EQ_ON=2, REVERB_ON=4, LIMITER_ON=8, LOUDNESS_ON=16, EXCITER_ON=32 };
+enum { DSP_ON=1, EQ_ON=2, REVERB_ON=4, LIMITER_ON=8, LOUDNESS_ON=16, EXCITER_ON=32, PEAK_NORMALIZATION_ON=64 };
 enum {
     P_ROOM,P_DECAY,P_DAMP,P_MIX,P_LIM_IN,P_LIMIT,P_RELEASE,P_CEILING,P_LOOKAHEAD,P_ADAPTIVE_RELEASE,
     P_LOUDNESS_TARGET,P_LOUDNESS_LRA,P_LOUDNESS_TP,P_LOUDNESS_BOOST_ONLY,
     P_LOUDNESS_LOOKAHEAD,P_LOUDNESS_UPDATE_MS,
     P_EXCITER_FREQUENCY,P_EXCITER_DRIVE,P_EXCITER_AMOUNT,P_EXCITER_TONE,P_EXCITER_EVEN,P_EXCITER_OUTPUT,
+    P_PEAK_TARGET,P_PEAK_CEILING,P_PEAK_BOOST_ONLY,P_PEAK_LOOKAHEAD,P_PEAK_UPDATE_MS,P_PEAK_MAX_BOOST,
     P_VALUE_COUNT
 };
 
@@ -2605,6 +2612,8 @@ static void *audio_thread(void *unused) {
             if (delay_frames != g.loudness_peak.delay_frames)
                 loudness_reset_lookahead(delay_frames);
         }
+        peak_normalization_prepare(&g.peak_normalization, g.rate,
+                (flags & DSP_ON) && (flags & PEAK_NORMALIZATION_ON), &p[P_PEAK_TARGET]);
         ConvolutionReverb *reverb=NULL;
         if((flags&REVERB_ON) && (flags&DSP_ON)) {
             pthread_mutex_lock(&g.reverb_lock);
@@ -2669,11 +2678,14 @@ static void *audio_thread(void *unused) {
                 if((flags&REVERB_ON) && reverb){float wet_l=0.f,wet_r=0.f,mix=clampf(p[P_MIX]/100.f,0.f,1.f);convolution_reverb_process(reverb,l,r,&wet_l,&wet_r);l=l*(1.f-mix)+wet_l*mix;r=r*(1.f-mix)+wet_r*mix;}
                 dynamics_bank_process(dynamics, &l, &r);
                 if(flags&LOUDNESS_ON) loudness_process(&l,&r,p);
+                peak_normalization_process(&g.peak_normalization, &l, &r);
                 if(flags&LIMITER_ON)limiter_process(&l,&r,p);
             }
             output[i*2]=l;output[i*2+1]=r;peaks[2]=fmaxf(peaks[2],fabsf(l));peaks[3]=fmaxf(peaks[3],fabsf(r));
         }
         if(reverb) pthread_mutex_unlock(&g.reverb_lock);
+        atomic_store(&g.peak_normalization_base_gain, g.peak_normalization.output_base_gain);
+        atomic_store(&g.peak_normalization_protection_gain, g.peak_normalization.output_protection_gain);
         for(int i=0;i<4;i++)atomic_store(&g.levels[i],atomic_load(&g.levels[i])*.84f+peaks[i]*.16f);
         uint64_t peak_now=now_ns();
         for(int i=0;i<4;i++) {
@@ -2844,6 +2856,9 @@ JNIEXPORT jboolean JNICALL Java_com_llawsxx_audioprocess_NativeAudio_start(JNIEn
     }
     if(!g.usb_input_host && !atomic_load(&g.use_network_input) && !atomic_load(&g.tone_enabled) && !open_stream(&g.input,AAUDIO_DIRECTION_INPUT,channels,inDev,rate,frames,inputPreset)){LOGE("AAudio input open failed");usb_host_audio_stop(g.usb_audio);g.usb_audio=NULL;return JNI_FALSE;}
     if(enableOutput && !g.usb_output_host && !open_stream(&g.output,AAUDIO_DIRECTION_OUTPUT,2,outDev,g.output_rate,frames,0)){LOGE("AAudio output open failed");if(g.input){AAudioStream_close(g.input);g.input=NULL;}input_ring_destroy();usb_host_audio_stop(g.usb_audio);g.usb_audio=NULL;return JNI_FALSE;}
+    peak_normalization_init(&g.peak_normalization, rate);
+    atomic_store(&g.peak_normalization_base_gain, 1.f);
+    atomic_store(&g.peak_normalization_protection_gain, 1.f);
     g.reverb=convolution_reverb_create(rate,g.values[P_ROOM],g.values[P_DECAY],g.values[P_DAMP]);
     g.net_jitter=calloc(NET_JITTER_SLOTS,sizeof(*g.net_jitter));
     g.net_aac_jitter=calloc(NET_AAC_JITTER_SLOTS,sizeof(*g.net_aac_jitter));
@@ -3061,7 +3076,7 @@ JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_configureTone(J
     pthread_mutex_unlock(&g.param_lock);
     atomic_store(&g.tone_enabled,enabled?1:0);
 }
-JNIEXPORT jfloatArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_levels(JNIEnv*e,jobject o){(void)o;jfloat v[13];for(int i=0;i<6;i++)v[i]=atomic_load(&g.levels[i]);for(int i=0;i<4;i++)v[6+i]=atomic_load(&g.peak_levels[i]);v[10]=atomic_load(&g.loudness_applied_gain);v[11]=atomic_load(&g.loudness_base_gain);v[12]=atomic_load(&g.loudness_peak_gain);jfloatArray a=(*e)->NewFloatArray(e,13);(*e)->SetFloatArrayRegion(e,a,0,13,v);return a;}
+JNIEXPORT jfloatArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_levels(JNIEnv*e,jobject o){(void)o;jfloat v[15];for(int i=0;i<6;i++)v[i]=atomic_load(&g.levels[i]);for(int i=0;i<4;i++)v[6+i]=atomic_load(&g.peak_levels[i]);v[10]=atomic_load(&g.loudness_applied_gain);v[11]=atomic_load(&g.loudness_base_gain);v[12]=atomic_load(&g.loudness_peak_gain);v[13]=atomic_load(&g.peak_normalization_base_gain);v[14]=atomic_load(&g.peak_normalization_protection_gain);jfloatArray a=(*e)->NewFloatArray(e,15);(*e)->SetFloatArrayRegion(e,a,0,15,v);return a;}
 JNIEXPORT jfloatArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_waveform(JNIEnv*e,jobject o){
     (void)o; jfloat v[2048]={0};
     pthread_mutex_lock(&g.waveform_lock);

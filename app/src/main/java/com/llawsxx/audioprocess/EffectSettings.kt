@@ -12,6 +12,8 @@ data class EffectSettings(
     val loudnessTarget: Float = -16f, val loudnessLra: Float = 7f, val loudnessTruePeak: Float = -1f,
     val loudnessBoostOnly: Boolean = false, val loudnessLookAhead: Float = 5f,
     val loudnessUpdateIntervalMs: Float = 1000f,
+    val peakNormalizationEnabled: Boolean = false,
+    val peakNormalization: PeakNormalizationSettings = PeakNormalizationSettings(),
     val dynamicsEnabled: Boolean = false,
     val dynamics: DynamicsSettings = DynamicsSettings()
 ) {
@@ -30,11 +32,17 @@ data class EffectSettings(
     fun save(p: SharedPreferences) {
         val previousBandCount = p.getInt("graphicEq.count", 0)
         val harmonic = exciter.normalized()
+        val peak = peakNormalization.normalized()
         val editor = p.edit()
             .putBoolean("dspEnabled", dspEnabled).putBoolean("eqEnabled", eqEnabled).putBoolean("reverbEnabled", reverbEnabled).putBoolean("limiterEnabled", limiterEnabled).putBoolean("loudnessEnabled", loudnessEnabled)
             .putFloat("reverbRoom", reverbRoom).putFloat("reverbDecay", reverbDecay).putFloat("reverbDamping", reverbDamping).putFloat("reverbMix", reverbMix)
             .putFloat("limiterInputGain", limiterInputGain).putFloat("limiterThreshold", limiterThreshold).putFloat("limiterRelease", limiterRelease).putFloat("limiterCeiling", limiterCeiling).putFloat("limiterLookAhead", limiterLookAhead).putBoolean("limiterAdaptiveRelease", limiterAdaptiveRelease)
             .putFloat("loudnessTarget", loudnessTarget).putFloat("loudnessLra", loudnessLra).putFloat("loudnessTruePeak", loudnessTruePeak).putBoolean("loudnessBoostOnly", loudnessBoostOnly).putFloat("loudnessLookAhead", loudnessLookAhead).putFloat("loudnessUpdateIntervalMs", loudnessUpdateIntervalMs)
+            .putBoolean("peakNormalization.enabled", peakNormalizationEnabled)
+            .putFloat("peakNormalization.target", peak.target).putFloat("peakNormalization.ceiling", peak.ceiling)
+            .putBoolean("peakNormalization.boostOnly", peak.boostOnly)
+            .putFloat("peakNormalization.lookAhead", peak.lookAhead).putFloat("peakNormalization.updateIntervalMs", peak.updateIntervalMs)
+            .putFloat("peakNormalization.maxBoost", peak.maxBoost)
             .putBoolean("exciterEnabled", exciterEnabled)
             .putFloat("exciter.frequency", harmonic.frequency).putFloat("exciter.drive", harmonic.drive)
             .putFloat("exciter.amount", harmonic.amount).putFloat("exciter.tone", harmonic.tone)
@@ -67,6 +75,13 @@ data class EffectSettings(
             reverbEnabled = p.getBoolean("reverbEnabled", true),
             limiterEnabled = p.getBoolean("limiterEnabled", true),
             loudnessEnabled = p.getBoolean("loudnessEnabled", true),
+            peakNormalizationEnabled = p.getBoolean("peakNormalization.enabled", false),
+            peakNormalization = PeakNormalizationSettings(
+                target = p.getFloat("peakNormalization.target", -1.5f), ceiling = p.getFloat("peakNormalization.ceiling", -1f),
+                boostOnly = p.getBoolean("peakNormalization.boostOnly", false), lookAhead = p.getFloat("peakNormalization.lookAhead", 5f),
+                updateIntervalMs = p.getFloat("peakNormalization.updateIntervalMs", 1000f),
+                maxBoost = p.getFloat("peakNormalization.maxBoost", 24f)
+            ).normalized(),
             exciterEnabled = p.getBoolean("exciterEnabled", false),
             exciter = HarmonicExciterSettings(
                 frequency = p.getFloat("exciter.frequency", 3000f), drive = p.getFloat("exciter.drive", 12f),

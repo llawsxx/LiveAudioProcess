@@ -69,6 +69,36 @@ fun UnifiedEffectsPanel(settings: EffectSettings, onChange: (EffectSettings) -> 
                 onChange(settings.copy(loudnessLookAhead = it))
             }
 
+            GroupTitle("峰值标准化 Peak Normalize")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("启用峰值标准化", color = Color.White, fontSize = 11.sp)
+                    Text("跟随最近 1 秒的立体声采样峰值，不使用 LUFS / LRA 统计", color = UnifiedMuted, fontSize = 10.sp)
+                }
+                Switch(checked = settings.peakNormalizationEnabled, onCheckedChange = { onChange(settings.copy(peakNormalizationEnabled = it)) })
+            }
+            if (settings.peakNormalizationEnabled && settings.loudnessEnabled) {
+                Text("与响度标准化串联处理；若只按峰值调整，请关闭响度标准化。", color = UnifiedTeal, fontSize = 10.sp)
+            }
+            val peak = settings.peakNormalization
+            ParameterSlider("目标峰值", peak.target, -30f..0f, { onChange(settings.copy(peakNormalization = peak.copy(target = it))) }, "${"%.1f".format(peak.target)} dBFS")
+            ParameterSlider("保护上限", peak.ceiling, -9f..0f, { onChange(settings.copy(peakNormalization = peak.copy(ceiling = it))) }, "${"%.1f".format(peak.ceiling)} dBFS")
+            ParameterSlider("最大提升", peak.maxBoost, 0f..60f, { onChange(settings.copy(peakNormalization = peak.copy(maxBoost = it))) }, "${"%.1f".format(peak.maxBoost)} dB")
+            Text("目标高于保护上限时以上限为准；低于 −60 dBFS 暂停提升。高增益会放大底噪。", color = UnifiedMuted, fontSize = 10.sp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("仅提升音量", color = Color.White, fontSize = 11.sp)
+                    Text("不衰减原始输入；原始超限峰值不会被压低", color = UnifiedMuted, fontSize = 10.sp)
+                }
+                Switch(checked = peak.boostOnly, onCheckedChange = { onChange(settings.copy(peakNormalization = peak.copy(boostOnly = it))) })
+            }
+            UpdateIntervalSlider(peak.updateIntervalMs) {
+                onChange(settings.copy(peakNormalization = peak.copy(updateIntervalMs = it)))
+            }
+            LookAheadSlider("前视时间", peak.lookAhead, 5f..50f) {
+                onChange(settings.copy(peakNormalization = peak.copy(lookAhead = it)))
+            }
+
             GroupTitle("限制器 Limiter")
             ParameterSlider("Input Gain", settings.limiterInputGain, -24f..24f, { onChange(settings.copy(limiterInputGain = it)) }, limiterDbLabel(settings.limiterInputGain))
             ParameterSlider("Threshold", settings.limiterThreshold, -24f..0f, { onChange(settings.copy(limiterThreshold = it)) }, limiterDbLabel(settings.limiterThreshold))
