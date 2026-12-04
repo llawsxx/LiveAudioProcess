@@ -42,6 +42,7 @@ fun WavFilePanel(
         OutlinedButton(onClick = onChoose, enabled = !loading) {
             Text(if (state.loaded) "更换 WAV 文件" else "选择 WAV 文件")
         }
+        Text("直接读取所选文件，不创建副本。", color = muted, fontSize = 11.sp)
         if (loading) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text("正在处理文件…", color = muted, fontSize = 12.sp)
@@ -75,7 +76,7 @@ fun WavFilePanel(
                 OutlinedButton(onClick = onRelease, enabled = !loading) { Text("释放文件") }
             }
             Text("停止后进度归零；释放文件会关闭读取线程并释放文件与播放缓冲。", color = muted, fontSize = 11.sp)
-            if (state.error) Text("文件读取中断，请重新选择 WAV 文件。", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+            if (state.error) Text("文件定位或读取失败，请重新选择 WAV 文件。", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             Text("拖动进度条跳转；文件音频经过当前 DSP 处理链，电平与声道选择同样生效。", color = muted, fontSize = 11.sp)
         } else {
             Text("支持单/双声道 PCM 8/16/24/32-bit、Float32 WAV；按引擎采样率播放。", color = muted, fontSize = 11.sp)

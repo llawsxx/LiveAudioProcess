@@ -23,7 +23,7 @@ static uint32_t little32(const unsigned char *bytes) {
 }
 
 static int read_at(int fd, uint64_t position, void *buffer, size_t bytes) {
-    if (seek_file(fd, (int64_t)position, SEEK_SET) < 0) return 0;
+    if (seek_file(fd, (int64_t)position, SEEK_SET) != (int64_t)position) return 0;
     size_t done = 0;
     while (done < bytes) {
         int count = (int)read(fd, (unsigned char *)buffer + done, bytes - done);
@@ -41,8 +41,10 @@ typedef struct {
 
 static int parse_wav(int fd, WavInfo *info) {
     int64_t length = seek_file(fd, 0, SEEK_END);
+    if (length < 0) return 7;
     unsigned char header[40];
-    if (length < 12 || !read_at(fd, 0, header, 12)) return 1;
+    if (length < 12) return 2;
+    if (!read_at(fd, 0, header, 12)) return 1;
     if (memcmp(header, "RIFF", 4) || memcmp(header + 8, "WAVE", 4)) return 2;
     uint64_t end = (uint64_t)little32(header + 4) + 8;
     if (end > (uint64_t)length) return 6;

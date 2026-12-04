@@ -978,37 +978,23 @@ class AudioEngine(private val context: Context) {
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         } ?: "WAV 文件"
-        val temporary = File.createTempFile("test-wav-", ".wav", context.cacheDir)
-        try {
-            resolver.openInputStream(uri)?.use { source ->
-                temporary.outputStream().use { target ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val count = source.read(buffer)
-                        if (count < 0) break
-                        target.write(buffer, 0, count)
-                    }
-                }
-            } ?: error("无法读取所选文件")
+        coroutineContext.ensureActive()
+        resolver.openFileDescriptor(uri, "r")?.use { descriptor ->
             coroutineContext.ensureActive()
-            ParcelFileDescriptor.open(temporary, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                val result = NativeAudio.loadWav(descriptor.fd)
-                check(result == 0) {
-                    when (result) {
-                        2 -> "文件不是有效的 RIFF WAV，或没有音频数据"
-                        3 -> "暂支持单/双声道、8～384 kHz、8/16/24/32-bit PCM 或 32-bit Float WAV"
-                        4 -> "无法分配 WAV 播放缓冲"
-                        5 -> "无法启动 WAV 读取线程"
-                        6 -> "WAV 文件不完整或已损坏"
-                        else -> "读取 WAV 文件失败"
-                    }
+            val result = NativeAudio.loadWav(descriptor.fd)
+            check(result == 0) {
+                when (result) {
+                    2 -> "文件不是有效的 RIFF WAV，或没有音频数据"
+                    3 -> "暂支持单/双声道、8～384 kHz、8/16/24/32-bit PCM 或 32-bit Float WAV"
+                    4 -> "无法分配 WAV 播放缓冲"
+                    5 -> "无法启动 WAV 读取线程"
+                    6 -> "WAV 文件不完整或已损坏"
+                    7 -> "WAV 文件定位失败，无法打开所选文件"
+                    else -> "读取 WAV 文件失败"
                 }
             }
-            wavFileName = name
-        } finally {
-            temporary.delete()
-        }
+        } ?: error("无法读取所选文件")
+        wavFileName = name
     }
 
     fun wavPlaybackState(): WavPlaybackState = if (NativeAudio.available)

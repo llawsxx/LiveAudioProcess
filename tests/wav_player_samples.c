@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #define O_BINARY 0
@@ -157,6 +158,31 @@ static void assert_released(WavPlayer *target) {
     for (int sample = 0; sample < 64; ++sample) assert(stereo[sample] == 0.f);
 }
 
+static void check_unseekable_source(void) {
+    int64_t before[9], after[9];
+    wav_player_status(&player, before);
+    int descriptors[2];
+#ifdef _WIN32
+    assert(_pipe(descriptors, 4096, O_BINARY) == 0);
+#else
+    assert(pipe(descriptors) == 0);
+#endif
+    unsigned char marker = 0x5a, received = 0;
+    assert(write(descriptors[1], &marker, 1) == 1);
+    int result = wav_player_load(&player, descriptors[0]);
+    assert(result != 0);
+#ifndef _WIN32
+    assert(result == 7);
+#endif
+    close(descriptors[1]);
+    assert(read(descriptors[0], &received, 1) == 1 && received == marker);
+    assert(read(descriptors[0], &received, 1) == 0);
+    close(descriptors[0]);
+    wav_player_status(&player, after);
+    for (int field = 0; field < 9; ++field) assert(before[field] == after[field]);
+    if (!before[0]) assert_released(&player);
+}
+
 static void check_stop(void) {
     assert(load_file(&player, "long.wav") == 0);
     wav_player_seek(&player, 15000);
@@ -233,6 +259,7 @@ int main(int argc, char **argv) {
     assert_released(&player);
     wav_player_release(&player);
     assert_released(&player);
+    check_unseekable_source();
     char name[64];
     for (int bits = 8; bits <= 32; bits += 8) {
         for (int channels = 1; channels <= 2; ++channels) {
@@ -245,6 +272,7 @@ int main(int argc, char **argv) {
     check_samples("extensible-float.wav", 1, 32, 3);
     check_samples("data-first.wav", 1, 16, 1);
     check_transport();
+    check_unseekable_source();
     check_conversion("44100.wav", 44100);
     check_conversion("96000.wav", 96000);
     assert(load_file(&player, "single.wav") == 0);
@@ -258,6 +286,6 @@ int main(int argc, char **argv) {
     check_release();
     wav_player_destroy(&independent);
     wav_player_destroy(&player);
-    puts("WAV decoding, streaming, seek, pause, stop, release/reload, concurrent rendering and sample-rate conversion passed");
+    puts("WAV decoding, streaming, seek, unseekable-source rejection, transport, resource release and sample-rate conversion passed");
     return 0;
 }
