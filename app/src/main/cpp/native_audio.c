@@ -33,6 +33,7 @@
 #include "loudness_peak.h"
 #include "peak_normalizer.h"
 #include "test_music.h"
+#include "wav_player.h"
 #include "usb_host_bridge.h"
 #include "wifi_aac_bridge.h"
 #include "wifi_opus_bridge.h"
@@ -224,6 +225,7 @@ typedef struct {
     double loudness_tp_db;
     LoudnessPeakLookahead loudness_peak;
     PeakNormalization peak_normalization;
+    WavPlayer wav_player;
     int loudness_was_active;
     atomic_ullong dsp_last_us, dsp_max_us;
     int net_sock, net_listen_sock, net_transport, net_codec, net_bitrate, net_port, net_packet_ms, net_pcm_packet_frames, net_aac_frames_per_packet, net_min_ms, net_max_ms;
@@ -327,6 +329,7 @@ typedef struct {
 } Engine;
 
 static Engine g = {
+    .wav_player = WAV_PLAYER_INITIALIZER,
     .peak_normalization_base_gain = ATOMIC_VAR_INIT(1.f),
     .peak_normalization_protection_gain = ATOMIC_VAR_INIT(1.f),
     .net_sock = -1,
@@ -2614,6 +2617,7 @@ static void *audio_thread(void *unused) {
         }
         peak_normalization_prepare(&g.peak_normalization, g.rate,
                 (flags & DSP_ON) && (flags & PEAK_NORMALIZATION_ON), &p[P_PEAK_TARGET]);
+        if (using_tone && tone_waveform == 8) wav_player_render(&g.wav_player, input, got, g.rate);
         ConvolutionReverb *reverb=NULL;
         if((flags&REVERB_ON) && (flags&DSP_ON)) {
             pthread_mutex_lock(&g.reverb_lock);
@@ -2624,6 +2628,11 @@ static void *audio_thread(void *unused) {
             int second=first+1; if(second>=g.in_channels)second=first;
             float l, r;
             if (using_network) { l=output[i*2]; r=output[i*2+1]; }
+            else if (using_tone && tone_waveform == 8) {
+                float level = clampf(tone_level, 0.f, 1.f);
+                l = tone_channels == 2 ? 0.f : input[i*2] * level;
+                r = tone_channels == 1 ? 0.f : input[i*2+1] * level;
+            }
             else if (using_tone) {
                 double phase=g.tone_phase;
                 double value;
@@ -3056,11 +3065,47 @@ JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_configureDynami
     free(pending);
     free(retired);
 }
+JNIEXPORT jint JNICALL Java_com_llawsxx_audioprocess_NativeAudio_loadWav(JNIEnv *env, jobject instance, jint fd) {
+    (void)env; (void)instance;
+    return wav_player_load(&g.wav_player, fd);
+}
+
+JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_playWav(JNIEnv *env, jobject instance, jboolean playing) {
+    (void)env; (void)instance;
+    wav_player_play(&g.wav_player, playing);
+}
+
+JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_stopWav(JNIEnv *env, jobject instance) {
+    (void)env; (void)instance;
+    wav_player_stop(&g.wav_player);
+}
+
+JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_releaseWav(JNIEnv *env, jobject instance) {
+    (void)env; (void)instance;
+    wav_player_release(&g.wav_player);
+}
+
+JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_seekWav(JNIEnv *env, jobject instance, jlong milliseconds) {
+    (void)env; (void)instance;
+    wav_player_seek(&g.wav_player, milliseconds);
+}
+
+JNIEXPORT jlongArray JNICALL Java_com_llawsxx_audioprocess_NativeAudio_wavState(JNIEnv *env, jobject instance) {
+    (void)instance;
+    int64_t status[9];
+    jlong values[9];
+    wav_player_status(&g.wav_player, status);
+    for (int index = 0; index < 9; ++index) values[index] = (jlong)status[index];
+    jlongArray result = (*env)->NewLongArray(env, 9);
+    if (result) (*env)->SetLongArrayRegion(env, result, 0, 9, values);
+    return result;
+}
+
 JNIEXPORT void JNICALL Java_com_llawsxx_audioprocess_NativeAudio_configureTone(JNIEnv*e,jobject o,jboolean enabled,jint waveform,jint music,jint channels,jfloat frequency,jfloat frequency2,jfloat durationSeconds,jfloat clickIntervalMs,jfloat level){
     (void)e;(void)o;
     float max_frequency=g.rate>0?(float)g.rate*.45f:20000.f;
     pthread_mutex_lock(&g.param_lock);
-    int normalized_waveform=waveform<0?0:(waveform>7?7:waveform);
+    int normalized_waveform=waveform<0?0:(waveform>8?8:waveform);
     int music_count=test_music_track_count();
     int normalized_music=music<0?0:(music>=music_count?music_count-1:music);
     int restart=g.tone_waveform!=normalized_waveform||g.tone_music!=normalized_music||(!atomic_load(&g.tone_enabled)&&enabled);

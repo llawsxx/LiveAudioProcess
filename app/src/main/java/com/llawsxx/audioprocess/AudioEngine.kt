@@ -15,6 +15,8 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.net.Uri
 import android.os.Environment
 import android.os.Build
 import android.os.Handler
@@ -23,6 +25,9 @@ import android.os.SystemClock
 import java.io.File
 import android.os.ParcelFileDescriptor
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 class AudioEngine(private val context: Context) {
     private val wifiConfigurationFailureNotice = "Wi-Fi 音频配置失败，所选 Wi-Fi 路由未生效"
@@ -114,6 +119,7 @@ class AudioEngine(private val context: Context) {
     private var usbPermissionPendingDeviceName: String? = null
     @Volatile var toneWaveform = 0
     @Volatile var toneMusic = 0
+    @Volatile private var wavFileName = ""
     @Volatile var toneChannels = 0
     @Volatile var toneFrequency = 1000f
     @Volatile var toneFrequency2 = 20000f
@@ -966,6 +972,65 @@ class AudioEngine(private val context: Context) {
         peakNormalizationSettings = settings.peakNormalization.normalized()
     }
     fun refreshNativeParameters() { pushNativeParameters() }
+    suspend fun loadWav(uri: Uri) = withContext(Dispatchers.IO) {
+        check(NativeAudio.available) { "当前设备不支持 Native 音频引擎" }
+        val resolver = context.contentResolver
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: "WAV 文件"
+        val temporary = File.createTempFile("test-wav-", ".wav", context.cacheDir)
+        try {
+            resolver.openInputStream(uri)?.use { source ->
+                temporary.outputStream().use { target ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        target.write(buffer, 0, count)
+                    }
+                }
+            } ?: error("无法读取所选文件")
+            coroutineContext.ensureActive()
+            ParcelFileDescriptor.open(temporary, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                val result = NativeAudio.loadWav(descriptor.fd)
+                check(result == 0) {
+                    when (result) {
+                        2 -> "文件不是有效的 RIFF WAV，或没有音频数据"
+                        3 -> "暂支持单/双声道、8～384 kHz、8/16/24/32-bit PCM 或 32-bit Float WAV"
+                        4 -> "无法分配 WAV 播放缓冲"
+                        5 -> "无法启动 WAV 读取线程"
+                        6 -> "WAV 文件不完整或已损坏"
+                        else -> "读取 WAV 文件失败"
+                    }
+                }
+            }
+            wavFileName = name
+        } finally {
+            temporary.delete()
+        }
+    }
+
+    fun wavPlaybackState(): WavPlaybackState = if (NativeAudio.available)
+        WavPlaybackState.fromNative(wavFileName, NativeAudio.wavState()) else WavPlaybackState()
+
+    fun playWav(playing: Boolean) {
+        if (NativeAudio.available) NativeAudio.playWav(playing)
+    }
+
+    fun stopWav() {
+        if (NativeAudio.available) NativeAudio.stopWav()
+    }
+
+    suspend fun releaseWav() = withContext(Dispatchers.IO) {
+        if (NativeAudio.available) NativeAudio.releaseWav()
+        wavFileName = ""
+    }
+
+    fun seekWav(milliseconds: Long) {
+        if (NativeAudio.available) NativeAudio.seekWav(milliseconds.coerceAtLeast(0))
+    }
+
     fun configureTone(enabled: Boolean) {
         if (NativeAudio.available) NativeAudio.configureTone(enabled, toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevel)
     }

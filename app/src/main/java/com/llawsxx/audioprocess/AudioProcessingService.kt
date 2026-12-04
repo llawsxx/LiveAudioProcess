@@ -91,7 +91,7 @@ class AudioProcessingService : Service() {
         val p = getSharedPreferences("audioprocess_settings", MODE_PRIVATE)
         val effects = EffectSettings.load(p)
         engine.applyEffects(effects)
-        engine.toneWaveform = p.getInt("toneWaveform", 0).coerceIn(0, 7)
+        engine.toneWaveform = p.getInt("toneWaveform", 0).coerceIn(0, 8)
         engine.toneMusic = p.getInt("toneMusic", 0).coerceIn(0, 5)
         engine.toneChannels = p.getInt("toneChannels", 0).coerceIn(0, 2)
         engine.toneFrequency = p.getFloat("toneFrequency", 1000f).coerceIn(1f, 20_000f)

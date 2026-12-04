@@ -47,7 +47,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.llawsxx.audioprocess.ui.theme.LiveAudioProcessTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -306,7 +308,28 @@ private fun LiveAudioProcessApp() {
     var inputPeakL by remember { mutableFloatStateOf(0f) }; var inputPeakR by remember { mutableFloatStateOf(0f) }
     var outputPeakL by remember { mutableFloatStateOf(0f) }; var outputPeakR by remember { mutableFloatStateOf(0f) }
     var waveformData by remember { mutableStateOf(FloatArray(2048)) }
-    var toneWaveform by remember { mutableIntStateOf(prefs.getInt("toneWaveform", 0).coerceIn(0, 7)) }
+    var toneWaveform by remember { mutableIntStateOf(prefs.getInt("toneWaveform", 0).coerceIn(0, 8)) }
+    val wavScope = rememberCoroutineScope()
+    var wavLoading by remember { mutableStateOf(false) }
+    var wavError by remember { mutableStateOf<String?>(null) }
+    var wavPlayback by remember { mutableStateOf(engine.wavPlaybackState()) }
+    val wavPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && !wavLoading) wavScope.launch {
+            wavLoading = true
+            wavError = null
+            try {
+                engine.loadWav(uri)
+                toneWaveform = 8
+                wavPlayback = engine.wavPlaybackState()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                wavError = error.message ?: "载入 WAV 文件失败"
+            } finally {
+                wavLoading = false
+            }
+        }
+    }
     var toneMusic by remember { mutableIntStateOf(prefs.getInt("toneMusic", 0).coerceIn(ToneMusicNames.indices)) }
     var showWaveforms by remember { mutableStateOf(prefs.getBoolean("showWaveforms", false)) }
     var showLevelMeters by remember { mutableStateOf(prefs.getBoolean("showLevelMeters", true)) }
@@ -489,6 +512,13 @@ private fun LiveAudioProcessApp() {
         }
     }
     LaunchedEffect(recording) { while (recording) { delay(1000); elapsed++ } }
+    LaunchedEffect(currentPage, input, toneWaveform) {
+        if (currentPage != 0 || input != InputSource.TEST_TONE || toneWaveform != 8) return@LaunchedEffect
+        while (true) {
+            wavPlayback = withContext(Dispatchers.Default) { engine.wavPlaybackState() }
+            delay(100)
+        }
+    }
     LaunchedEffect(running, showWaveforms, currentPage) {
         if (currentPage != 0) return@LaunchedEffect
         if (!running) return@LaunchedEffect
@@ -885,7 +915,34 @@ private fun LiveAudioProcessApp() {
                 wifiOutputEnabled, { enabled -> if (input != InputSource.WIFI) { wifiOutputEnabled = enabled; wifiActive = configureWifiForCurrentRoute(); syncEngine() } },
                 channelPairs, channelPair, { channelPair = it; syncEngine() }, routeNotice
             )
-            if (input == InputSource.TEST_TONE) TonePanel(toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevelDb, { selected -> toneWaveform = selected; when (selected) { 4 -> { toneFrequency = 20f; toneFrequency2 = 20_000f }; 6 -> { toneFrequency = 19_000f; toneFrequency2 = 20_000f }; else -> Unit } }, { toneMusic = it }, { toneChannels = it }, { toneFrequency = it }, { toneFrequency2 = it }, { toneDurationSeconds = it }, { toneClickIntervalMs = it }, { toneLevelDb = it })
+            if (input == InputSource.TEST_TONE) TonePanel(toneWaveform, toneMusic, toneChannels, toneFrequency, toneFrequency2, toneDurationSeconds, toneClickIntervalMs, toneLevelDb, { selected -> toneWaveform = selected; when (selected) { 4 -> { toneFrequency = 20f; toneFrequency2 = 20_000f }; 6 -> { toneFrequency = 19_000f; toneFrequency2 = 20_000f }; else -> Unit } }, { toneMusic = it }, { toneChannels = it }, { toneFrequency = it }, { toneFrequency2 = it }, { toneDurationSeconds = it }, { toneClickIntervalMs = it }, { toneLevelDb = it }) {
+                WavFilePanel(
+                    state = wavPlayback,
+                    running = running,
+                    loading = wavLoading,
+                    error = wavError,
+                    onChoose = { wavPicker.launch(arrayOf("audio/*", "application/octet-stream")) },
+                    onPlay = { engine.playWav(it); wavPlayback = engine.wavPlaybackState() },
+                    onStop = { engine.stopWav(); wavPlayback = engine.wavPlaybackState() },
+                    onRelease = {
+                        wavScope.launch {
+                            wavLoading = true
+                            wavError = null
+                            try {
+                                engine.releaseWav()
+                                wavPlayback = engine.wavPlaybackState()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                wavError = error.message ?: "释放 WAV 文件失败"
+                            } finally {
+                                wavLoading = false
+                            }
+                        }
+                    },
+                    onSeek = { engine.seekWav(it); wavPlayback = engine.wavPlaybackState() }
+                )
+            }
             EnginePanelWithIoRates(rate, { rate = it; syncEngine() }, outputRate, { outputRate = it; syncEngine() }, buffer, { buffer = it; syncEngine() }, running)
             RecordingPanel(
                 dryBits = dryRecordingBitDepth,
@@ -998,12 +1055,12 @@ private fun LogPanel(lines: List<String>, onClear: () -> Unit) {
 }
 @Composable private fun LevelPanel(inputL: Float, inputR: Float, outputL: Float, outputR: Float, limiterGain: Float, limiterReleaseMs: Float, active: Boolean, limiterActive: Boolean) { Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("信号电平", color = Color.White, fontWeight = FontWeight.SemiBold); Text("峰值监视 · ${if (active) "实时" else "待机"}", color = Muted, fontSize = 12.sp) }; Spacer(Modifier.height(13.dp)); MeterRow("INPUT L / DRY", inputL, Teal); Spacer(Modifier.height(6.dp)); MeterRow("INPUT R / DRY", inputR, Teal); Spacer(Modifier.height(8.dp)); MeterRow("OUTPUT L / WET", outputL, Amber); Spacer(Modifier.height(6.dp)); MeterRow("OUTPUT R / WET", outputR, Amber); Spacer(Modifier.height(12.dp)); HorizontalDivider(color = Color(0xFF344248)); Spacer(Modifier.height(9.dp)); Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("LIMITER", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold); Text(if (limiterActive) "ACTIVE" else "BYPASS", color = if (limiterActive) Teal else Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold) }; Spacer(Modifier.height(5.dp)); Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("GAIN", color = Muted, fontSize = 10.sp); Text("%.6f".format(limiterGain), color = Color.White, fontSize = 11.sp); Text("RELEASE", color = Muted, fontSize = 10.sp); Text(limiterReleaseStatus(limiterReleaseMs), color = Color.White, fontSize = 11.sp) } } } }
 @Composable private fun MeterRow(label: String, level: Float, tint: Color) { Row(verticalAlignment = Alignment.CenterVertically) { Text(label, color = Muted, fontSize = 10.sp, modifier = Modifier.width(86.dp)); LinearProgressIndicator(progress = { level.coerceIn(0f, 1f) }, modifier = Modifier.weight(1f).height(7.dp).clip(RoundedCornerShape(4.dp)), color = tint, trackColor = Color(0xFF2C3B40)); Text("${(-60 + level * 60).toInt()} dB", color = Color.White, fontSize = 11.sp, modifier = Modifier.width(52.dp).padding(start = 8.dp)) } }
-@Composable private fun TonePanel(waveform: Int, music: Int, channels: Int, frequency: Float, frequency2: Float, durationSeconds: Float, clickIntervalMs: Float, levelDb: Int, onWaveform: (Int) -> Unit, onMusic: (Int) -> Unit, onChannels: (Int) -> Unit, onFrequency: (Float) -> Unit, onFrequency2: (Float) -> Unit, onDurationSeconds: (Float) -> Unit, onClickIntervalMs: (Float) -> Unit, onLevelDb: (Int) -> Unit) {
+@Composable private fun TonePanel(waveform: Int, music: Int, channels: Int, frequency: Float, frequency2: Float, durationSeconds: Float, clickIntervalMs: Float, levelDb: Int, onWaveform: (Int) -> Unit, onMusic: (Int) -> Unit, onChannels: (Int) -> Unit, onFrequency: (Float) -> Unit, onFrequency2: (Float) -> Unit, onDurationSeconds: (Float) -> Unit, onClickIntervalMs: (Float) -> Unit, onLevelDb: (Int) -> Unit, wavContent: @Composable () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SectionTitle("测试 Tone / 音乐", "SIGNAL GENERATOR")
             Text("信号类型", color = Muted, fontSize = 12.sp)
-            ToneChoiceRow(listOf("正弦波", "方波", "三角波", "噪声", "对数扫频", "脉冲", "双音 IMD", "测试音乐"), waveform, onWaveform)
+            ToneChoiceRow(listOf("正弦波", "方波", "三角波", "噪声", "对数扫频", "脉冲", "双音 IMD", "测试音乐", "WAV 文件"), waveform, onWaveform)
             Text("声道", color = Muted, fontSize = 12.sp)
             ToneChoiceRow(listOf("双声道", "仅左声道", "仅右声道"), channels, onChannels)
             when (waveform) {
@@ -1027,6 +1084,7 @@ private fun LogPanel(lines: List<String>, onClear: () -> Unit) {
                     ToneMusicDropdown(music, onMusic)
                     Text("公版旋律片段 · 实时合成 · 循环播放", color = Teal, fontSize = 11.sp)
                 }
+                8 -> wavContent()
                 3 -> Unit
                 else -> {
                     EffectSlider("频率", "1 Hz - 20 kHz", frequency, 1f..20000f, onFrequency, "${frequency.toInt()} Hz")
