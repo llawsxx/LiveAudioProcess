@@ -218,8 +218,14 @@ static void configurable_maximum_boost(void) {
 
 static void configurable_gain_time_constants(void) {
     const int rates[] = {8000, 44100, 48000, 192000};
-    const float times[] = {1.f, 80.f, 600.f, 10000.f};
+    const float times[] = {1.f, 80.f, 600.f, 10000.f, 30000.f};
     for (size_t rate_index = 0; rate_index < sizeof(rates) / sizeof(rates[0]); ++rate_index) {
+        PeakNormalizer defaults;
+        peak_normalizer_init(&defaults, rates[rate_index], 1.0);
+        double expected_coefficient = 1.0 - exp(-1.0 / ((double)rates[rate_index] * 10.0));
+        require(fabs(defaults.attack_coefficient - expected_coefficient) < 1e-12 &&
+                fabs(defaults.release_coefficient - expected_coefficient) < 1e-12,
+                "initial gain times did not default to ten seconds");
         for (size_t time_index = 0; time_index < sizeof(times) / sizeof(times[0]); ++time_index) {
             for (int increasing = 0; increasing <= 1; ++increasing) {
                 int rate = rates[rate_index];
@@ -299,14 +305,14 @@ static void gain_speed_changes_preserve_state_and_normalize(void) {
     parameters[6] = NAN;
     parameters[7] = INFINITY;
     peak_normalization_prepare(&processor, 48000, 1, parameters);
-    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 600.0)))) < 1e-12 &&
-            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 80.0)))) < 1e-12,
-            "nonfinite gain speeds did not restore original defaults");
+    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 10000.0)))) < 1e-12 &&
+            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 10000.0)))) < 1e-12,
+            "nonfinite gain speeds did not restore ten-second defaults");
     parameters[6] = -10.f;
-    parameters[7] = 30000.f;
+    parameters[7] = 60000.f;
     peak_normalization_prepare(&processor, 48000, 1, parameters);
     require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / 48000.0))) < 1e-12 &&
-            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 10000.0)))) < 1e-12,
+            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 30000.0)))) < 1e-12,
             "gain speed bounds were not enforced");
 }
 

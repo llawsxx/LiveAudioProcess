@@ -83,8 +83,8 @@ data class EffectSettings(
                 boostOnly = p.getBoolean("peakNormalization.boostOnly", false), lookAhead = p.getFloat("peakNormalization.lookAhead", 5f),
                 updateIntervalMs = p.getFloat("peakNormalization.updateIntervalMs", 1000f),
                 maxBoost = p.getFloat("peakNormalization.maxBoost", 24f),
-                gainIncreaseMs = p.getFloat("peakNormalization.gainIncreaseMs", 600f),
-                gainDecreaseMs = p.getFloat("peakNormalization.gainDecreaseMs", 80f)
+                gainIncreaseMs = p.getFloat("peakNormalization.gainIncreaseMs", 10000f),
+                gainDecreaseMs = p.getFloat("peakNormalization.gainDecreaseMs", 10000f)
             ).normalized(),
             exciterEnabled = p.getBoolean("exciterEnabled", false),
             exciter = HarmonicExciterSettings(

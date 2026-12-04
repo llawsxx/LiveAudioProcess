@@ -7,7 +7,7 @@ import org.junit.Test
 class PeakNormalizationSettingsTest {
     @Test
     fun nativeValuesMatchTheDedicatedNativeParameterBlock() {
-        assertArrayEquals(floatArrayOf(-1.5f, -1f, 0f, 5f, 1000f, 24f, 600f, 80f), PeakNormalizationSettings().nativeValues(), 0f)
+        assertArrayEquals(floatArrayOf(-1.5f, -1f, 0f, 5f, 1000f, 24f, 10000f, 10000f), PeakNormalizationSettings().nativeValues(), 0f)
         val settings = PeakNormalizationSettings(-6f, -2f, true, 30f, 100f, 36f, 1200f, 40f)
         assertArrayEquals(floatArrayOf(-6f, -2f, 1f, 30f, 100f, 36f, 1200f, 40f), settings.nativeValues(), 0f)
     }
@@ -37,14 +37,16 @@ class PeakNormalizationSettingsTest {
     fun gainTimesHaveIndependentDefaultsAndBounds() {
         listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY).forEach { invalid ->
             val settings = PeakNormalizationSettings(gainIncreaseMs = invalid, gainDecreaseMs = invalid).normalized()
-            assertEquals(600f, settings.gainIncreaseMs)
-            assertEquals(80f, settings.gainDecreaseMs)
+            assertEquals(10000f, settings.gainIncreaseMs)
+            assertEquals(10000f, settings.gainDecreaseMs)
         }
-        val bounded = PeakNormalizationSettings(gainIncreaseMs = -100f, gainDecreaseMs = 30000f).normalized()
+        val bounded = PeakNormalizationSettings(gainIncreaseMs = -100f, gainDecreaseMs = 60000f).normalized()
         assertEquals(1f, bounded.gainIncreaseMs)
-        assertEquals(10000f, bounded.gainDecreaseMs)
-        assertEquals(10000f, PeakNormalizationSettings(gainIncreaseMs = 30000f).normalized().gainIncreaseMs)
+        assertEquals(30000f, bounded.gainDecreaseMs)
+        assertEquals(30000f, PeakNormalizationSettings(gainIncreaseMs = 60000f).normalized().gainIncreaseMs)
         assertEquals(1f, PeakNormalizationSettings(gainDecreaseMs = 0f).normalized().gainDecreaseMs)
+        assertArrayEquals(floatArrayOf(30000f, 30000f), PeakNormalizationSettings(
+            gainIncreaseMs = 30000f, gainDecreaseMs = 30000f).nativeValues().takeLast(2).toFloatArray(), 0f)
         assertArrayEquals(floatArrayOf(321f, 123f), PeakNormalizationSettings(
             gainIncreaseMs = 321f, gainDecreaseMs = 123f).nativeValues().takeLast(2).toFloatArray(), 0f)
     }

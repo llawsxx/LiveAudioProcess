@@ -95,10 +95,10 @@ fun UnifiedEffectsPanel(settings: EffectSettings, onChange: (EffectSettings) -> 
             UpdateIntervalSlider(peak.updateIntervalMs) {
                 onChange(settings.copy(peakNormalization = peak.copy(updateIntervalMs = it)))
             }
-            ParameterSlider("提升时间", peak.gainIncreaseMs, 1f..10000f, {
+            ParameterSlider("提升时间", peak.gainIncreaseMs, 1f..30000f, {
                 onChange(settings.copy(peakNormalization = peak.copy(gainIncreaseMs = it)))
             }, releaseLabel(peak.gainIncreaseMs))
-            ParameterSlider("降低时间", peak.gainDecreaseMs, 1f..10000f, {
+            ParameterSlider("降低时间", peak.gainDecreaseMs, 1f..30000f, {
                 onChange(settings.copy(peakNormalization = peak.copy(gainDecreaseMs = it)))
             }, releaseLabel(peak.gainDecreaseMs))
             Text("控制标准化增益的提升 / 降低速度，时间越短调整越快；约一个时间常数完成 63% 的线性增益变化。峰值保护独立工作。", color = UnifiedMuted, fontSize = 10.sp)

@@ -7,8 +7,8 @@ data class PeakNormalizationSettings(
     val lookAhead: Float = 5f,
     val updateIntervalMs: Float = 1000f,
     val maxBoost: Float = 24f,
-    val gainIncreaseMs: Float = 600f,
-    val gainDecreaseMs: Float = 80f
+    val gainIncreaseMs: Float = 10000f,
+    val gainDecreaseMs: Float = 10000f
 ) {
     fun normalized(): PeakNormalizationSettings = copy(
         target = finiteRange(target, -1.5f, -30f, 0f),
@@ -16,8 +16,8 @@ data class PeakNormalizationSettings(
         lookAhead = finiteRange(lookAhead, 5f, 5f, 50f),
         updateIntervalMs = finiteRange(updateIntervalMs, 1000f, 100f, 3000f),
         maxBoost = finiteRange(maxBoost, 24f, 0f, 60f),
-        gainIncreaseMs = finiteRange(gainIncreaseMs, 600f, 1f, 10000f),
-        gainDecreaseMs = finiteRange(gainDecreaseMs, 80f, 1f, 10000f)
+        gainIncreaseMs = finiteRange(gainIncreaseMs, 10000f, 1f, 30000f),
+        gainDecreaseMs = finiteRange(gainDecreaseMs, 10000f, 1f, 30000f)
     )
 
     fun nativeValues(): FloatArray = normalized().let { settings ->

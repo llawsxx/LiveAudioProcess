@@ -197,19 +197,19 @@ class EffectSettingsTest {
     }
 
     @Test
-    fun oldPeakPreferencesPreserveOriginalGainSpeeds() {
+    fun oldPeakPreferencesDefaultToTenSecondGainTimes() {
         val preferences = memoryPreferences(mutableMapOf(
             "peakNormalization.enabled" to true, "peakNormalization.maxBoost" to 12f
         ))
         val restored = EffectSettings.load(preferences)
-        assertEquals(600f, restored.peakNormalization.gainIncreaseMs)
-        assertEquals(80f, restored.peakNormalization.gainDecreaseMs)
+        assertEquals(10000f, restored.peakNormalization.gainIncreaseMs)
+        assertEquals(10000f, restored.peakNormalization.gainDecreaseMs)
         assertEquals(12f, restored.peakNormalization.maxBoost)
         restored.copy(peakNormalization = restored.peakNormalization.copy(
-            gainIncreaseMs = -100f, gainDecreaseMs = 30000f)).save(preferences)
+            gainIncreaseMs = -100f, gainDecreaseMs = 60000f)).save(preferences)
         val normalized = EffectSettings.load(preferences).peakNormalization
         assertEquals(1f, normalized.gainIncreaseMs)
-        assertEquals(10000f, normalized.gainDecreaseMs)
+        assertEquals(30000f, normalized.gainDecreaseMs)
         assertEquals(12f, normalized.maxBoost)
     }
 

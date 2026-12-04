@@ -18,7 +18,7 @@ void peak_normalizer_init(PeakNormalizer *state, int rate, double initial_gain) 
     state->block_frames = (rate + 5) / 10;
     if (state->block_frames < 1) state->block_frames = 1;
     state->gain = state->desired_gain = fmax(initial_gain, .001);
-    peak_normalizer_configure(state, -1.5f, -1.f, 1000.f, 0, 24.f, 600.f, 80.f);
+    peak_normalizer_configure(state, -1.5f, -1.f, 1000.f, 0, 24.f, 10000.f, 10000.f);
     state->gain = state->desired_gain = fmin(state->gain, state->maximum_gain);
 }
 
@@ -29,8 +29,8 @@ void peak_normalizer_configure(PeakNormalizer *state, float target_db,
     ceiling_db = finite_parameter(ceiling_db, -1.f, -9.f, 0.f);
     update_ms = finite_parameter(update_ms, 1000.f, 100.f, 3000.f);
     max_boost_db = finite_parameter(max_boost_db, 24.f, 0.f, 60.f);
-    gain_increase_ms = finite_parameter(gain_increase_ms, 600.f, 1.f, 10000.f);
-    gain_decrease_ms = finite_parameter(gain_decrease_ms, 80.f, 1.f, 10000.f);
+    gain_increase_ms = finite_parameter(gain_increase_ms, 10000.f, 1.f, 30000.f);
+    gain_decrease_ms = finite_parameter(gain_decrease_ms, 10000.f, 1.f, 30000.f);
     state->attack_coefficient = 1.0 - exp(-1000.0 / ((double)state->rate * gain_decrease_ms));
     state->release_coefficient = 1.0 - exp(-1000.0 / ((double)state->rate * gain_increase_ms));
     state->maximum_gain = pow(10.0, max_boost_db / 20.0);
