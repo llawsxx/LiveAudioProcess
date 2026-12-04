@@ -7,9 +7,9 @@ import org.junit.Test
 class PeakNormalizationSettingsTest {
     @Test
     fun nativeValuesMatchTheDedicatedNativeParameterBlock() {
-        assertArrayEquals(floatArrayOf(-1.5f, -1f, 0f, 5f, 1000f, 24f), PeakNormalizationSettings().nativeValues(), 0f)
-        val settings = PeakNormalizationSettings(-6f, -2f, true, 30f, 100f, 36f)
-        assertArrayEquals(floatArrayOf(-6f, -2f, 1f, 30f, 100f, 36f), settings.nativeValues(), 0f)
+        assertArrayEquals(floatArrayOf(-1.5f, -1f, 0f, 5f, 1000f, 24f, 600f, 80f), PeakNormalizationSettings().nativeValues(), 0f)
+        val settings = PeakNormalizationSettings(-6f, -2f, true, 30f, 100f, 36f, 1200f, 40f)
+        assertArrayEquals(floatArrayOf(-6f, -2f, 1f, 30f, 100f, 36f, 1200f, 40f), settings.nativeValues(), 0f)
     }
 
     @Test
@@ -31,5 +31,21 @@ class PeakNormalizationSettingsTest {
         assertEquals(0f, PeakNormalizationSettings(maxBoost = -10f).normalized().maxBoost)
         assertEquals(60f, PeakNormalizationSettings(maxBoost = 100f).normalized().maxBoost)
         assertEquals(12f, PeakNormalizationSettings(maxBoost = 12f).nativeValues()[5])
+    }
+
+    @Test
+    fun gainTimesHaveIndependentDefaultsAndBounds() {
+        listOf(Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY).forEach { invalid ->
+            val settings = PeakNormalizationSettings(gainIncreaseMs = invalid, gainDecreaseMs = invalid).normalized()
+            assertEquals(600f, settings.gainIncreaseMs)
+            assertEquals(80f, settings.gainDecreaseMs)
+        }
+        val bounded = PeakNormalizationSettings(gainIncreaseMs = -100f, gainDecreaseMs = 30000f).normalized()
+        assertEquals(1f, bounded.gainIncreaseMs)
+        assertEquals(10000f, bounded.gainDecreaseMs)
+        assertEquals(10000f, PeakNormalizationSettings(gainIncreaseMs = 30000f).normalized().gainIncreaseMs)
+        assertEquals(1f, PeakNormalizationSettings(gainDecreaseMs = 0f).normalized().gainDecreaseMs)
+        assertArrayEquals(floatArrayOf(321f, 123f), PeakNormalizationSettings(
+            gainIncreaseMs = 321f, gainDecreaseMs = 123f).nativeValues().takeLast(2).toFloatArray(), 0f)
     }
 }

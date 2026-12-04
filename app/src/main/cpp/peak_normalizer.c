@@ -14,21 +14,25 @@ static float finite_parameter(float value, float fallback, float minimum, float 
 void peak_normalizer_init(PeakNormalizer *state, int rate, double initial_gain) {
     memset(state, 0, sizeof(*state));
     if (rate < 1) rate = 48000;
+    state->rate = rate;
     state->block_frames = (rate + 5) / 10;
     if (state->block_frames < 1) state->block_frames = 1;
     state->gain = state->desired_gain = fmax(initial_gain, .001);
-    state->attack_coefficient = 1.0 - exp(-1.0 / ((double)rate * .080));
-    state->release_coefficient = 1.0 - exp(-1.0 / ((double)rate * .600));
-    peak_normalizer_configure(state, -1.5f, -1.f, 1000.f, 0, 24.f);
+    peak_normalizer_configure(state, -1.5f, -1.f, 1000.f, 0, 24.f, 600.f, 80.f);
     state->gain = state->desired_gain = fmin(state->gain, state->maximum_gain);
 }
 
 void peak_normalizer_configure(PeakNormalizer *state, float target_db,
-                               float ceiling_db, float update_ms, int boost_only, float max_boost_db) {
+                               float ceiling_db, float update_ms, int boost_only, float max_boost_db,
+                               float gain_increase_ms, float gain_decrease_ms) {
     target_db = finite_parameter(target_db, -1.5f, -30.f, 0.f);
     ceiling_db = finite_parameter(ceiling_db, -1.f, -9.f, 0.f);
     update_ms = finite_parameter(update_ms, 1000.f, 100.f, 3000.f);
     max_boost_db = finite_parameter(max_boost_db, 24.f, 0.f, 60.f);
+    gain_increase_ms = finite_parameter(gain_increase_ms, 600.f, 1.f, 10000.f);
+    gain_decrease_ms = finite_parameter(gain_decrease_ms, 80.f, 1.f, 10000.f);
+    state->attack_coefficient = 1.0 - exp(-1000.0 / ((double)state->rate * gain_decrease_ms));
+    state->release_coefficient = 1.0 - exp(-1000.0 / ((double)state->rate * gain_increase_ms));
     state->maximum_gain = pow(10.0, max_boost_db / 20.0);
     state->desired_gain = fmin(state->desired_gain, state->maximum_gain);
     state->target = pow(10.0, fmin(target_db, ceiling_db) / 20.0);
@@ -98,7 +102,7 @@ void peak_normalization_prepare(PeakNormalization *state, int rate, int enabled,
     state->boost_only = values[2] >= .5f;
     state->ceiling = pow(10.0, ceiling_db / 20.0);
     peak_normalizer_configure(&state->normalizer, values[0], ceiling_db,
-                              values[4], state->boost_only, values[5]);
+                              values[4], state->boost_only, values[5], values[6], values[7]);
 }
 
 void peak_normalization_process(PeakNormalization *state, float *left, float *right) {

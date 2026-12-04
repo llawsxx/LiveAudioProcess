@@ -142,7 +142,7 @@ class EffectSettingsTest {
             loudnessEnabled = true, loudnessTarget = -21f, loudnessLra = 12f,
             loudnessTruePeak = -3f, loudnessBoostOnly = true, loudnessLookAhead = 15f,
             loudnessUpdateIntervalMs = 2300f, peakNormalizationEnabled = true,
-            peakNormalization = PeakNormalizationSettings(-2.5f, -2f, false, 25f, 300f, 36f)
+            peakNormalization = PeakNormalizationSettings(-2.5f, -2f, false, 25f, 300f, 36f, 1234f, 4321f)
         )
         settings.save(preferences)
         assertEquals(settings, EffectSettings.load(preferences))
@@ -173,7 +173,9 @@ class EffectSettingsTest {
         val preferences = memoryPreferences(mutableMapOf(
             "peakNormalization.target" to Float.NaN, "peakNormalization.ceiling" to Float.POSITIVE_INFINITY,
             "peakNormalization.lookAhead" to -1f, "peakNormalization.updateIntervalMs" to 9999f,
-            "peakNormalization.maxBoost" to Float.NaN
+            "peakNormalization.maxBoost" to Float.NaN,
+            "peakNormalization.gainIncreaseMs" to Float.NaN,
+            "peakNormalization.gainDecreaseMs" to Float.POSITIVE_INFINITY
         ))
         val restored = EffectSettings.load(preferences)
         assertEquals(PeakNormalizationSettings(updateIntervalMs = 3000f), restored.peakNormalization)
@@ -192,6 +194,23 @@ class EffectSettingsTest {
         )))
         assertTrue(restored.peakNormalizationEnabled)
         assertEquals(PeakNormalizationSettings(target = -2f, updateIntervalMs = 300f, maxBoost = 24f), restored.peakNormalization)
+    }
+
+    @Test
+    fun oldPeakPreferencesPreserveOriginalGainSpeeds() {
+        val preferences = memoryPreferences(mutableMapOf(
+            "peakNormalization.enabled" to true, "peakNormalization.maxBoost" to 12f
+        ))
+        val restored = EffectSettings.load(preferences)
+        assertEquals(600f, restored.peakNormalization.gainIncreaseMs)
+        assertEquals(80f, restored.peakNormalization.gainDecreaseMs)
+        assertEquals(12f, restored.peakNormalization.maxBoost)
+        restored.copy(peakNormalization = restored.peakNormalization.copy(
+            gainIncreaseMs = -100f, gainDecreaseMs = 30000f)).save(preferences)
+        val normalized = EffectSettings.load(preferences).peakNormalization
+        assertEquals(1f, normalized.gainIncreaseMs)
+        assertEquals(10000f, normalized.gainDecreaseMs)
+        assertEquals(12f, normalized.maxBoost)
     }
 
     private fun memoryPreferences(values: MutableMap<String, Any> = mutableMapOf()): SharedPreferences {

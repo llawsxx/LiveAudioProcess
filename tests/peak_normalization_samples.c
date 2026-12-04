@@ -21,7 +21,7 @@ static double linear(double decibels) {
 }
 
 static void configure(int rate, float target, float ceiling, int boost_only, int delay_ms, int interval_ms) {
-    float parameters[] = {target, ceiling, (float)boost_only, (float)delay_ms, (float)interval_ms, 24.f};
+    float parameters[] = {target, ceiling, (float)boost_only, (float)delay_ms, (float)interval_ms, 24.f, 600.f, 80.f};
     peak_normalization_init(&processor, rate);
     peak_normalization_prepare(&processor, rate, 1, parameters);
 }
@@ -91,7 +91,7 @@ static void interval_updates(void) {
     for (size_t interval_index = 0; interval_index < sizeof(intervals) / sizeof(intervals[0]); ++interval_index) {
         int interval = intervals[interval_index];
         peak_normalizer_init(&normalizer, 8000, 1.0);
-        peak_normalizer_configure(&normalizer, -1.5f, -1.f, (float)interval, 0, 24.f);
+        peak_normalizer_configure(&normalizer, -1.5f, -1.f, (float)interval, 0, 24.f, 600.f, 80.f);
         int first_update = 8000 * interval / 1000;
         for (int frame = 1; frame <= first_update; ++frame) {
             peak_normalizer_process(&normalizer, .1f, .025f);
@@ -103,7 +103,7 @@ static void interval_updates(void) {
 }
 
 static void bypass_reset_and_instance_isolation(void) {
-    float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, 24.f};
+    float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, 24.f, 600.f, 80.f};
     configure(48000, -1.5f, -1.f, 0, 5, 100);
     render(.1, 4.0);
     peak_normalization_init(&independent, 48000);
@@ -126,7 +126,7 @@ static void bypass_reset_and_instance_isolation(void) {
     parameters[3] = 50.f;
     peak_normalization_prepare(&processor, 96000, 1, parameters);
     require(processor.lookahead.delay_frames == 4800, "lookahead setting ignored");
-    float malformed[] = {NAN, INFINITY, 0.f, -INFINITY, NAN, NAN};
+    float malformed[] = {NAN, INFINITY, 0.f, -INFINITY, NAN, NAN, NAN, INFINITY};
     peak_normalization_prepare(&processor, 48000, 1, malformed);
     require(fabs(processor.normalizer.target - linear(-1.5)) < .000001 &&
             processor.normalizer.update_interval == 10 && processor.lookahead.delay_frames == 240,
@@ -169,7 +169,7 @@ static void reported_gains_follow_delayed_output(void) {
     }
     require(observed_protection, "monitor did not show transient peak protection");
     require(observed_delayed_gain, "monitor incorrectly reports undelayed gain");
-    float parameters[] = {-12.f, -1.f, 1.f, 5.f, 100.f, 24.f};
+    float parameters[] = {-12.f, -1.f, 1.f, 5.f, 100.f, 24.f, 600.f, 80.f};
     configure(48000, -12.f, -1.f, 1, 5, 100);
     render(1.2, 3.0);
     require(fabs(processor.output_base_gain * processor.output_protection_gain - 1.f) < .000001,
@@ -182,7 +182,7 @@ static void reported_gains_follow_delayed_output(void) {
 static void configurable_maximum_boost(void) {
     const float caps[] = {0.f, 6.f, 12.f, 24.f, 48.f, 60.f};
     for (size_t cap_index = 0; cap_index < sizeof(caps) / sizeof(caps[0]); ++cap_index) {
-        float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, caps[cap_index]};
+        float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, caps[cap_index], 600.f, 80.f};
         configure(48000, -1.5f, -1.f, 0, 5, 100);
         peak_normalization_prepare(&processor, 48000, 1, parameters);
         double output_peak = render(.0011, 9.0);
@@ -195,7 +195,7 @@ static void configurable_maximum_boost(void) {
     configure(48000, -1.5f, -1.f, 0, 5, 100);
     render(.01, 8.0);
     double previous_gain = processor.normalizer.gain;
-    float lower_cap[] = {-1.5f, -1.f, 0.f, 5.f, 3000.f, 6.f};
+    float lower_cap[] = {-1.5f, -1.f, 0.f, 5.f, 3000.f, 6.f, 600.f, 80.f};
     peak_normalization_prepare(&processor, 48000, 1, lower_cap);
     require(processor.normalizer.gain == previous_gain, "lowering gain cap caused an abrupt gain jump");
     require(processor.normalizer.desired_gain <= processor.normalizer.maximum_gain &&
@@ -216,6 +216,100 @@ static void configurable_maximum_boost(void) {
     require(fabs(processor.normalizer.maximum_gain - 1000.0) < .000001, "maximum boost upper bound not enforced");
 }
 
+static void configurable_gain_time_constants(void) {
+    const int rates[] = {8000, 44100, 48000, 192000};
+    const float times[] = {1.f, 80.f, 600.f, 10000.f};
+    for (size_t rate_index = 0; rate_index < sizeof(rates) / sizeof(rates[0]); ++rate_index) {
+        for (size_t time_index = 0; time_index < sizeof(times) / sizeof(times[0]); ++time_index) {
+            for (int increasing = 0; increasing <= 1; ++increasing) {
+                int rate = rates[rate_index];
+                float time_ms = times[time_index];
+                PeakNormalizer normalizer;
+                peak_normalizer_init(&normalizer, rate, increasing ? 1.0 : 5.0);
+                peak_normalizer_configure(&normalizer, -1.5f, -1.f, 1000.f, 0, 24.f,
+                                          increasing ? time_ms : 321.f, increasing ? 123.f : time_ms);
+                int frames = (int)(rate * (double)time_ms / 1000.0 + .5);
+                normalizer.block_frames = frames + 1;
+                normalizer.desired_gain = increasing ? 5.0 : 1.0;
+                double initial_gain = normalizer.gain;
+                for (int frame = 0; frame < frames; ++frame)
+                    peak_normalizer_process(&normalizer, .1f, .025f);
+                double remaining = exp(-1000.0 * frames / ((double)rate * time_ms));
+                double expected = normalizer.desired_gain + (initial_gain - normalizer.desired_gain) * remaining;
+                require(fabs(normalizer.gain - expected) < .00000001,
+                        "gain smoothing did not follow the configured directional time constant");
+            }
+        }
+    }
+}
+
+static void configurable_gain_speeds_affect_audio(void) {
+    float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, 24.f, 20.f, 40.f};
+    configure(48000, -1.5f, -1.f, 0, 5, 100);
+    peak_normalization_prepare(&processor, 48000, 1, parameters);
+    require(fabs(20.0 * log10(render(.1, .7)) + 1.5) < .01,
+            "fast gain increase did not reach target on actual audio");
+    double fast_increase_gain = processor.normalizer.gain;
+    parameters[6] = 6000.f;
+    configure(48000, -1.5f, -1.f, 0, 5, 100);
+    peak_normalization_prepare(&processor, 48000, 1, parameters);
+    render(.1, .7);
+    require(processor.normalizer.gain < 2.0 && fast_increase_gain > 8.0,
+            "slow gain increase had no effect on actual audio");
+    for (int slow = 0; slow <= 1; ++slow) {
+        parameters[7] = slow ? 6000.f : 10.f;
+        configure(48000, -1.5f, -1.f, 0, 5, 100);
+        peak_normalization_prepare(&processor, 48000, 1, parameters);
+        processor.normalizer.gain = processor.normalizer.desired_gain = 8.0;
+        render(.8, .7);
+        if (slow) {
+            require(processor.normalizer.gain > 7.0,
+                    "slow gain decrease did not keep the base gain moving slowly");
+            require(processor.output_protection_gain < .2f,
+                    "slow gain decrease disabled independent peak protection");
+        } else {
+            require(processor.normalizer.gain < 1.1, "fast gain decrease had no effect");
+        }
+    }
+}
+
+static void gain_speed_changes_preserve_state_and_normalize(void) {
+    float parameters[] = {-1.5f, -1.f, 0.f, 5.f, 100.f, 24.f, 20.f, 2000.f};
+    configure(48000, -1.5f, -1.f, 0, 5, 100);
+    render(.1, .35);
+    double gain = processor.normalizer.gain;
+    double desired = processor.normalizer.desired_gain;
+    double protection_release = processor.lookahead.release_coeff;
+    int block_count = processor.normalizer.block_count;
+    int position = processor.normalizer.position;
+    uint64_t frame_index = processor.lookahead.frame_index;
+    peak_normalization_prepare(&processor, 48000, 1, parameters);
+    require(processor.normalizer.gain == gain && processor.normalizer.desired_gain == desired,
+            "changing gain speed caused an abrupt gain jump");
+    require(processor.normalizer.block_count == block_count && processor.normalizer.position == position &&
+            processor.lookahead.frame_index == frame_index, "changing gain speed cleared audio or measurement history");
+    require(processor.lookahead.release_coeff == protection_release,
+            "gain speed changed independent peak protection release");
+    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 20.0)))) < 1e-12 &&
+            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 2000.0)))) < 1e-12,
+            "directional parameters did not reach their native coefficients");
+    peak_normalization_prepare(&processor, 96000, 1, parameters);
+    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / (96000.0 * 20.0)))) < 1e-12,
+            "sample rate change did not preserve the configured gain speed");
+    parameters[6] = NAN;
+    parameters[7] = INFINITY;
+    peak_normalization_prepare(&processor, 48000, 1, parameters);
+    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 600.0)))) < 1e-12 &&
+            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 80.0)))) < 1e-12,
+            "nonfinite gain speeds did not restore original defaults");
+    parameters[6] = -10.f;
+    parameters[7] = 30000.f;
+    peak_normalization_prepare(&processor, 48000, 1, parameters);
+    require(fabs(processor.normalizer.release_coefficient - (1.0 - exp(-1000.0 / 48000.0))) < 1e-12 &&
+            fabs(processor.normalizer.attack_coefficient - (1.0 - exp(-1000.0 / (48000.0 * 10000.0)))) < 1e-12,
+            "gain speed bounds were not enforced");
+}
+
 int main(void) {
     steady_sines();
     chorus_and_transient_recovery();
@@ -225,6 +319,9 @@ int main(void) {
     original_protection_has_independent_state();
     reported_gains_follow_delayed_output();
     configurable_maximum_boost();
-    puts("Peak normalization: steady target, recovery, protection, gate, configurable gain cap, smooth cap changes, bypass and gain monitoring passed");
+    configurable_gain_time_constants();
+    configurable_gain_speeds_affect_audio();
+    gain_speed_changes_preserve_state_and_normalize();
+    puts("Peak normalization: steady target, configurable gain speeds, protection, gate, gain cap, live changes, bypass and gain monitoring passed");
     return 0;
 }

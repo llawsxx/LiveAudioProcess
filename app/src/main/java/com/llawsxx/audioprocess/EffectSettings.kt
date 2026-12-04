@@ -43,6 +43,8 @@ data class EffectSettings(
             .putBoolean("peakNormalization.boostOnly", peak.boostOnly)
             .putFloat("peakNormalization.lookAhead", peak.lookAhead).putFloat("peakNormalization.updateIntervalMs", peak.updateIntervalMs)
             .putFloat("peakNormalization.maxBoost", peak.maxBoost)
+            .putFloat("peakNormalization.gainIncreaseMs", peak.gainIncreaseMs)
+            .putFloat("peakNormalization.gainDecreaseMs", peak.gainDecreaseMs)
             .putBoolean("exciterEnabled", exciterEnabled)
             .putFloat("exciter.frequency", harmonic.frequency).putFloat("exciter.drive", harmonic.drive)
             .putFloat("exciter.amount", harmonic.amount).putFloat("exciter.tone", harmonic.tone)
@@ -80,7 +82,9 @@ data class EffectSettings(
                 target = p.getFloat("peakNormalization.target", -1.5f), ceiling = p.getFloat("peakNormalization.ceiling", -1f),
                 boostOnly = p.getBoolean("peakNormalization.boostOnly", false), lookAhead = p.getFloat("peakNormalization.lookAhead", 5f),
                 updateIntervalMs = p.getFloat("peakNormalization.updateIntervalMs", 1000f),
-                maxBoost = p.getFloat("peakNormalization.maxBoost", 24f)
+                maxBoost = p.getFloat("peakNormalization.maxBoost", 24f),
+                gainIncreaseMs = p.getFloat("peakNormalization.gainIncreaseMs", 600f),
+                gainDecreaseMs = p.getFloat("peakNormalization.gainDecreaseMs", 80f)
             ).normalized(),
             exciterEnabled = p.getBoolean("exciterEnabled", false),
             exciter = HarmonicExciterSettings(
